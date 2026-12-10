@@ -40,7 +40,7 @@ LANG_ROOT = os.path.join(DATA_DIR, "Lang")
 
 # --- 插件自身更新 (GitHub) ---
 SELF_REPO = "jialan123/limbus-cn-decky"
-SELF_VERSION = "0.2.2"
+SELF_VERSION = "0.2.3"
 
 # --- 玻璃窗 (智能 P 键) ---
 GLASSWIN_DIR_NAME = "SmartP"

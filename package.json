@@ -1,6 +1,6 @@
 {
   "name": "limbus-cn-decky",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Steam Deck 边狱公司 (Limbus Company) 零协会汉化一键安装插件",
   "type": "module",
   "scripts": {

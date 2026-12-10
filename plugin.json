@@ -1,7 +1,7 @@
 {
   "name": "边狱公司汉化",
   "author": "jialan123",
-  "flags": ["debug"],
+  "flags": [],
   "api_version": 1,
   "publish": {
     "tags": ["limbus", "localization", "chinese", "汉化", "边狱公司"],
