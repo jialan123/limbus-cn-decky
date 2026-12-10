@@ -9,6 +9,7 @@
 import os
 import re
 import json
+import ssl
 import asyncio
 import zipfile
 import urllib.request
@@ -21,6 +22,11 @@ import decky
 GITHUB_API = "https://api.github.com/repos/LocalizeLimbusCompany/LocalizeLimbusCompany"
 GITHUB_RAW = "https://raw.githubusercontent.com/LocalizeLimbusCompany/LocalizeLimbusCompany"
 FONT_TTF_URL = f"{GITHUB_RAW}/main/Fonts/ChineseFont.ttf"
+FONT_7Z_URL = f"{GITHUB_RAW}/main/Fonts/LLCCN-Font.7z"
+FONT_7Z_MIRROR = (
+    "https://cdn.jsdelivr.net/gh/LocalizeLimbusCompany/"
+    "LocalizeLimbusCompany@main/Fonts/LLCCN-Font.7z"
+)
 FALLBACK_FONT_URL = (
     "https://download.zeroasso.top/files/LLCCN-Font.7z"
 )
@@ -34,7 +40,7 @@ LANG_ROOT = os.path.join(DATA_DIR, "Lang")
 
 # --- 插件自身更新 (GitHub) ---
 SELF_REPO = "jialan123/limbus-cn-decky"
-SELF_VERSION = "0.2.1"
+SELF_VERSION = "0.2.2"
 
 # --- 玻璃窗 (智能 P 键) ---
 GLASSWIN_DIR_NAME = "SmartP"
@@ -51,19 +57,46 @@ def _log(msg: str) -> None:
     decky.logger.info(f"[LimbusCN] {msg}")
 
 
+# ---------------------------------------------------------------------------
+# 网络层: 内置 CA bundle, 避免 Steam Deck 上系统证书缺失导致 SSL 校验失败
+# ---------------------------------------------------------------------------
+def _ca_bundle() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "assets", "cert", "cacert.pem")
+
+
+def _ssl_context() -> ssl.SSLContext | None:
+    """优先使用内置 cacert.pem 的上下文; 不可用时退回默认校验."""
+    bundle = _ca_bundle()
+    if os.path.isfile(bundle):
+        try:
+            ctx = ssl.create_default_context(cafile=bundle)
+            return ctx
+        except Exception as e:  # noqa: BLE001
+            _log(f"加载 CA bundle 失败, 退回默认: {e}")
+    return None
+
+
+def _open_https(url: str, timeout: int = 60):
+    """带 UA 与内置 CA 的 urlopen. 返回 response."""
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    ctx = _ssl_context()
+    if ctx is not None:
+        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
 def _http_get(url: str, timeout: int = 60) -> bytes:
     """带 User-Agent 的 GET, 返回 bytes. 失败抛 urllib.error.URLError."""
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _open_https(url, timeout) as resp:
         return resp.read()
 
 
 def _download(url: str, dest: str, timeout: int = 300) -> None:
     """流式下载 url 到 dest 文件."""
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     tmp = dest + ".part"
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp, "wb") as f:
+        with _open_https(url, timeout) as resp, open(tmp, "wb") as f:
             while True:
                 chunk = resp.read(65536)
                 if not chunk:
@@ -207,49 +240,124 @@ def _glasswin_assets_dir() -> str:
 
 
 def _proton_prefix(steam_root: str) -> str | None:
-    """从游戏 appmanifest 读取 Proton 版本, 拼出 compatdata prefix 路径.
+    """定位游戏对应的 Proton prefix (compatdata/{APP_ID}/pfx).
 
     玻璃窗的二进制要放进游戏对应的 Proton prefix 内, 这样在 wine 环境里
     才能用注入.exe 把 SmartP.bridge.dll 注入 LimbusCompany.exe.
+    游戏可能装在任意 Steam 库 (含 SD 卡), 故遍历所有库目录.
     """
     if not steam_root:
         return None
-    acf = os.path.join(steam_root, "steamapps", f"appmanifest_{APP_ID}.acf")
-    if not os.path.exists(acf):
-        return None
-    try:
-        with open(acf, "r", encoding="utf-8", errors="ignore") as f:
-            text = f.read()
-    except OSError:
-        return None
-    # "config" { "protonversion" "proton-9.0-4" }
-    m = re.search(r'"protonversion"\s*"([^"]+)"', text)
-    proton = m.group(1) if m else "Proton - Experimental"
-    prefix_dir = os.path.join(steam_root, "steamapps", "compatdata", APP_ID, "pfx")
-    if os.path.isdir(prefix_dir):
-        return prefix_dir
+    libs = _parse_library_folders(steam_root)
+    for lib in libs:
+        prefix_dir = os.path.join(lib, "steamapps", "compatdata", APP_ID, "pfx")
+        if os.path.isdir(prefix_dir):
+            _log(f"Proton prefix: {prefix_dir}")
+            return prefix_dir
+    _log("未找到 compatdata prefix, 可能游戏尚未用 Proton 运行过")
     return None
 
 
+def _proton_tool_name(steam_root: str) -> str | None:
+    """读取游戏实际使用的 Proton 工具名 (config_info 优先, appmanifest 兜底)."""
+    if not steam_root:
+        return None
+    # config_info 文件记录了该游戏当前选用的兼容工具名
+    ci = os.path.join(steam_root, "steamapps", "compatdata", APP_ID, "config_info")
+    if os.path.isfile(ci):
+        try:
+            with open(ci, "r", encoding="utf-8", errors="ignore") as f:
+                txt = f.read().strip()
+            if txt:
+                return txt
+        except OSError:
+            pass
+    # appmanifest 的 config.protonversion
+    acf = os.path.join(steam_root, "steamapps", f"appmanifest_{APP_ID}.acf")
+    if os.path.exists(acf):
+        try:
+            with open(acf, "r", encoding="utf-8", errors="ignore") as f:
+                text = f.read()
+        except OSError:
+            return None
+        m = re.search(r'"protonversion"\s*"([^"]+)"', text)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _proton_bin_dirs(steam_root: str) -> list[str]:
+    """枚举所有可能的 Proton 安装目录 (含用户自装/GE-Proton 等)."""
+    dirs: list[str] = []
+    if not steam_root:
+        return dirs
+    steamapps = os.path.join(steam_root, "steamapps")
+    common = os.path.join(steamapps, "common")
+    if os.path.isdir(common):
+        try:
+            names = sorted(os.listdir(common))
+        except OSError:
+            names = []
+        # 名字含 proton 的都算 (大小写不敏感)
+        for n in names:
+            if "proton" in n.lower():
+                dirs.append(os.path.join(common, n))
+    # 自定义兼容工具目录 (GE-Proton 等)
+    ctd = os.path.join(steamapps, "compatibilitytools.d")
+    if os.path.isdir(ctd):
+        try:
+            names = sorted(os.listdir(ctd))
+        except OSError:
+            names = []
+        for n in names:
+            if "proton" in n.lower():
+                dirs.append(os.path.join(ctd, n))
+    return dirs
+
+
 def _find_wine(steam_root: str) -> str | None:
-    """查找 Proton 的 wine64 可执行文件."""
-    candidates: list[str] = []
-    if steam_root:
-        compat = os.path.join(steam_root, "steamapps", "common")
-        # 常见 Proton 安装位置
-        for d in ("Proton - Experimental", "Proton"):
-            c = os.path.join(compat, d, "files", "bin", "wine64")
+    """查找 Proton 的 wine64/wine 可执行文件, 优先游戏实际选用的工具."""
+    bins: list[str] = []
+    tool = _proton_tool_name(steam_root)
+    _log(f"Proton 工具名: {tool}")
+    all_dirs = _proton_bin_dirs(steam_root)
+
+    # 游戏实际选用的工具优先
+    if tool:
+        # tool 可能带完整路径或含空格, 尝试多种归一化
+        t = os.path.basename(tool)
+        for d in all_dirs:
+            base = os.path.basename(os.path.normpath(d))
+            if base.lower() == t.lower() or t.lower() in base.lower() or base.lower() in t.lower():
+                bins.append(os.path.join(d, "files", "bin", "wine64"))
+                bins.append(os.path.join(d, "files", "bin", "wine"))
+                break
+    # 其余 Proton 目录 (files/bin 下优先 wine64, 再 wine)
+    for d in all_dirs:
+        for exe in ("wine64", "wine"):
+            c = os.path.join(d, "files", "bin", exe)
             if os.path.isfile(c):
-                candidates.append(c)
-    # 系统 wine (若是原生 SteamOS 以外环境)
+                bins.append(c)
+    # 也直接尝试 Steam 自带 Proton 的兼容链接位置
+    if steam_root:
+        for name in ("wine64", "wine"):
+            bins.append(os.path.join(steam_root, "steamapps", "common", "Proton - Experimental", "files", "bin", name))
+
+    # 系统 wine (原生 Linux / 非 SteamOS 环境)
     import shutil as _shutil
     for name in ("wine64", "wine"):
         p = _shutil.which(name)
         if p:
-            candidates.append(p)
-    for c in candidates:
+            bins.append(p)
+
+    seen: set[str] = set()
+    for c in bins:
+        if not c or c in seen:
+            continue
+        seen.add(c)
         if os.path.isfile(c) and os.access(c, os.X_OK):
             return c
+    _log(f"未找到 wine64, 已扫描目录: {all_dirs}")
     return None
 
 
@@ -327,34 +435,106 @@ def _write_lang_config(game_dir: str, lang: str) -> None:
         json.dump(obj, f, ensure_ascii=False, indent=2)
 
 
+def _builtin_font_path() -> str | None:
+    """返回插件内置字体 (若存在)."""
+    p = os.path.join(_plugin_dir(), "assets", "font", "ChineseFont.ttf")
+    return p if os.path.isfile(p) else None
+
+
+def _is_ttf(path: str) -> bool:
+    """粗略判断文件是否为 TTF/OTF."""
+    try:
+        with open(path, "rb") as f:
+            magic = f.read(4)
+        return magic in (b"\x00\x01\x00\x00", b"OTTO", b"true", b"ttcf")
+    except OSError:
+        return False
+
+
+def _extract_7z(src: str, dest_dir: str) -> None:
+    """把 7z 包解压到 dest_dir. 优先 py7zr, 失败回退系统 7z/7za."""
+    try:
+        import py7zr  # type: ignore
+        _log("使用 py7zr 解压字体包")
+        with py7zr.SevenZipFile(src, mode="r") as z:
+            z.extractall(dest_dir)
+        return
+    except Exception as e:  # noqa: BLE001
+        _log(f"py7zr 解压失败: {e}")
+
+    import shutil
+    for exe in ("7z", "7za", "7zr"):
+        p = shutil.which(exe)
+        if p:
+            try:
+                import subprocess
+                subprocess.run([p, "x", "-y", f"-o{dest_dir}", src],
+                               check=True, capture_output=True)
+                return
+            except Exception as e:  # noqa: BLE001
+                _log(f"{exe} 解压失败: {e}")
+    raise RuntimeError("无可用 7z 解压工具 (py7zr 与 7z 均不可用)")
+
+
 def _install_font(game_dir: str) -> None:
-    """下载字体并放到 Font/Context/ChineseFont.ttf."""
+    """把中文字体放到 Lang/LLC_zh-CN/Font/Context/ChineseFont.ttf.
+
+    优先级: 内置字体 > 直连 ttf > 7z 包(解压).
+    """
     font_dest = os.path.join(game_dir, LANG_ROOT, LANG_DIR_NAME,
                              "Font", "Context", "ChineseFont.ttf")
-    if os.path.exists(font_dest):
+    if os.path.exists(font_dest) and os.path.getsize(font_dest) > 100000:
         _log("字体已存在, 跳过")
         return
     os.makedirs(os.path.dirname(font_dest), exist_ok=True)
 
-    # 首选: 仓库根目录的现成 ttf (23.8MB)
+    # 1) 内置字体
+    builtin = _builtin_font_path()
+    if builtin and _is_ttf(builtin):
+        import shutil
+        _log("使用内置字体")
+        shutil.copy2(builtin, font_dest)
+        return
+
+    # 2) 直连 ttf
+    try:
+        _log(f"下载字体 ttf: {FONT_TTF_URL}")
+        _download(FONT_TTF_URL, font_dest)
+        if _is_ttf(font_dest) and os.path.getsize(font_dest) > 100000:
+            return
+        os.remove(font_dest)
+    except Exception as e:  # noqa: BLE001
+        _log(f"ttf 直连失败: {e}")
+
+    # 3) 7z 包
     last_err: Exception | None = None
-    for url in (FONT_TTF_URL, FALLBACK_FONT_URL):
+    for url in (FONT_7Z_URL, FONT_7Z_MIRROR, FALLBACK_FONT_URL):
+        sevenz_path = os.path.join(game_dir, "LLCCN-Font.7z")
         try:
-            _log(f"下载字体: {url}")
-            _download(url, font_dest)
-            # 如果是 7z 格式 (fallback), 无法用 zipfile 解压 —— 这里只支持直连 ttf
-            if url.endswith(".7z") and zipfile.is_zipfile(font_dest) is False:
-                # 7z 需要外部工具, 移到 .7z 交给后续处理提示
-                os.rename(font_dest, font_dest + ".7z")
-                os.remove(font_dest + ".7z")
-                raise ValueError("fallback 为 7z, 本插件仅支持直连 ttf")
-            if os.path.getsize(font_dest) > 100000:
+            _log(f"下载字体 7z: {url}")
+            _download(url, sevenz_path)
+            tmp_dir = os.path.join(game_dir, "_font_tmp")
+            os.makedirs(tmp_dir, exist_ok=True)
+            _extract_7z(sevenz_path, tmp_dir)
+            # 7z 内结构: LimbusCompany_Data/Lang/LLC_zh-CN/Font/Context/ChineseFont.ttf
+            extracted = os.path.join(tmp_dir, "LimbusCompany_Data", "Lang",
+                                     LANG_DIR_NAME, "Font", "Context", "ChineseFont.ttf")
+            if os.path.isfile(extracted) and _is_ttf(extracted):
+                import shutil
+                shutil.copy2(extracted, font_dest)
+                import shutil as _sh
+                _sh.rmtree(tmp_dir, ignore_errors=True)
+                os.remove(sevenz_path)
                 return
-            os.remove(font_dest)
+            raise RuntimeError(f"7z 内未找到 ChineseFont.ttf: {url}")
         except Exception as e:  # noqa: BLE001
             last_err = e
-            _log(f"字体下载失败 ({url}): {e}")
-    raise RuntimeError(f"字体下载失败: {last_err}")
+            _log(f"7z 字体下载/解压失败 ({url}): {e}")
+            try:
+                os.remove(sevenz_path)
+            except OSError:
+                pass
+    raise RuntimeError(f"字体安装失败: {last_err}")
 
 
 # ---------------------------------------------------------------------------

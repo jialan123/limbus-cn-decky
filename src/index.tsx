@@ -441,7 +441,7 @@ function UpdateTab({ busy, setBusy, stage, setStage }: {
         </PanelSectionRow>
         <PanelSectionRow>
           <div className={staticClasses.PanelSectionTitle}>
-            更新源：github.com/LimbusCN-Decky/limbus-cn-decky/releases
+            更新源：github.com/jialan123/limbus-cn-decky/releases
           </div>
         </PanelSectionRow>
       </PanelSection>
@@ -458,9 +458,9 @@ function Content() {
 
   return (
     <div>
-      <PanelSection>
+      <PanelSection title="功能">
         <PanelSectionRow>
-          <div style={{ display: "flex", gap: "8px" }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
             <ButtonItem
               layout="below"
               disabled={busy}
