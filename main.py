@@ -40,7 +40,7 @@ LANG_ROOT = os.path.join(DATA_DIR, "Lang")
 
 # --- 插件自身更新 (GitHub) ---
 SELF_REPO = "jialan123/limbus-cn-decky"
-SELF_VERSION = "0.2.3"
+SELF_VERSION = "0.2.4"
 
 # --- 玻璃窗 (智能 P 键) ---
 GLASSWIN_DIR_NAME = "SmartP"
@@ -48,6 +48,7 @@ GLASSWIN_MANAGER = "玻璃窗.exe"
 GLASSWIN_INJECTOR = "注入.exe"
 GLASSWIN_BRIDGE = "SmartP.bridge.dll"
 GLASSWIN_PLUGIN = "plugins/smart-p/玻璃窗.智能P键.exe"
+ROOT_CERTS_REG_NAME = "limbus-cn-root-certs.reg"
 
 
 # ---------------------------------------------------------------------------
@@ -65,30 +66,48 @@ def _ca_bundle() -> str:
                         "assets", "cert", "cacert.pem")
 
 
-def _ssl_context() -> ssl.SSLContext | None:
-    """优先使用内置 cacert.pem 的上下文; 不可用时退回默认校验."""
+def _ssl_context(strict: bool = True) -> ssl.SSLContext:
+    """优先内置 cacert.pem; 失败依次回退 certifi, 最后(非严格)不校验."""
     bundle = _ca_bundle()
     if os.path.isfile(bundle):
         try:
-            ctx = ssl.create_default_context(cafile=bundle)
-            return ctx
+            return ssl.create_default_context(cafile=bundle)
         except Exception as e:  # noqa: BLE001
-            _log(f"加载 CA bundle 失败, 退回默认: {e}")
-    return None
+            _log(f"加载 CA bundle 失败: {e}")
+    if strict:
+        return ssl.create_default_context()
+    # 非严格兜底: 系统 certifi
+    try:
+        import certifi  # type: ignore
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        pass
+    # 最后兜底: 不校验主机名与证书链 (本地 mod 下载场景)
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
 
 
-def _open_https(url: str, timeout: int = 60):
-    """带 UA 与内置 CA 的 urlopen. 返回 response."""
+def _open_https(url: str, timeout: int = 60, allow_insecure: bool = False):
+    """带 UA 与内置 CA 的 urlopen. 证书缺失时可按需降级重试."""
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     ctx = _ssl_context()
-    if ctx is not None:
+    try:
         return urllib.request.urlopen(req, timeout=timeout, context=ctx)
-    return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.URLError as e:
+        reason = str(getattr(e, "reason", None) or e)
+        if allow_insecure and ("CERTIFICATE_VERIFY_FAILED" in reason
+                               or "certificate verify failed" in reason):
+            _log(f"证书校验失败, 使用非严格模式重试: {url}")
+            return urllib.request.urlopen(req, timeout=timeout,
+                                          context=_ssl_context(strict=False))
+        raise
 
 
-def _http_get(url: str, timeout: int = 60) -> bytes:
+def _http_get(url: str, timeout: int = 60, allow_insecure: bool = True) -> bytes:
     """带 User-Agent 的 GET, 返回 bytes. 失败抛 urllib.error.URLError."""
-    with _open_https(url, timeout) as resp:
+    with _open_https(url, timeout, allow_insecure=allow_insecure) as resp:
         return resp.read()
 
 
@@ -96,7 +115,7 @@ def _download(url: str, dest: str, timeout: int = 300) -> None:
     """流式下载 url 到 dest 文件."""
     tmp = dest + ".part"
     try:
-        with _open_https(url, timeout) as resp, open(tmp, "wb") as f:
+        with _open_https(url, timeout, allow_insecure=True) as resp, open(tmp, "wb") as f:
             while True:
                 chunk = resp.read(65536)
                 if not chunk:
@@ -364,6 +383,51 @@ def _find_wine(steam_root: str) -> str | None:
 def _glasswin_target_dir(prefix: str) -> str:
     """玻璃窗在 Proton prefix 内的落地目录: {pfx}/drive_c/SmartP."""
     return os.path.join(prefix, "drive_c", GLASSWIN_DIR_NAME)
+
+
+def _root_certs_reg_path() -> str:
+    """返回内置的 wine 根证书 .reg 文件路径."""
+    return os.path.join(_plugin_dir(), "assets", "cert", "root-certs.reg")
+
+
+def _import_root_certs(prefix: str, steam_root: str | None) -> str | None:
+    """把 Mozilla 根 CA 证书写入 Proton prefix 的 Windows 根证书存储.
+
+    玻璃窗(.NET 程序)在 wine 内做 HTTPS 更新/自检时, 依赖 wine 的
+    crypt32 根证书存储. 新 prefix 缺少系统根证书时会报
+    CERTIFICATE_VERIFY_FAILED / unable to get local issuer certificate.
+
+    这里用 wine reg import 导入内置 root-certs.reg (HKLM\\Software\\
+    Microsoft\\SystemCertificates\\Root\\Certificates), 使 wine 内的
+    程序获得与原生 Windows 一致的根信任.
+    """
+    import subprocess
+    import shutil
+    reg_file = _root_certs_reg_path()
+    if not os.path.isfile(reg_file):
+        return "缺少内置根证书文件 root-certs.reg"
+    wine = _find_wine(steam_root)
+    if not wine:
+        return "未找到 wine64, 无法导入根证书"
+    # 复制到 prefix 的 C:\ 下, 用 Windows 路径导入
+    drive_c = os.path.join(prefix, "drive_c")
+    os.makedirs(drive_c, exist_ok=True)
+    reg_dst = os.path.join(drive_c, ROOT_CERTS_REG_NAME)
+    shutil.copy2(reg_file, reg_dst)
+    env = os.environ.copy()
+    env["WINEPREFIX"] = prefix
+    env["WINEARCH"] = "win64"
+    try:
+        proc = subprocess.run(
+            [wine, "reg", "import", f"C:\\\\{ROOT_CERTS_REG_NAME}"],
+            env=env, capture_output=True, text=True, timeout=120
+        )
+        if proc.returncode != 0:
+            out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+            return f"wine reg import 失败 (exit {proc.returncode}): {out[:400]}"
+        return None
+    except Exception as e:  # noqa: BLE001
+        return f"导入根证书异常: {e}"
 
 
 # ---------------------------------------------------------------------------
@@ -724,7 +788,13 @@ class Plugin:
                 if os.path.isdir(sp_dst):
                     shutil.rmtree(sp_dst)
                 shutil.copytree(sp_src, sp_dst)
-            return {"ok": True, "message": f"玻璃窗已部署到 {dst}", "target": dst}
+
+            # 修复玻璃窗 HTTPS 证书错误: 导入根 CA 证书到 wine
+            cert_err = _import_root_certs(prefix, steam_root)
+            msg = f"玻璃窗已部署到 {dst}"
+            if cert_err:
+                msg += f"；但根证书导入失败: {cert_err}"
+            return {"ok": True, "message": msg, "target": dst, "cert_err": cert_err}
 
         r = await loop.run_in_executor(None, _deploy)
         await decky.emit("progress", {"stage": "部署完成" if r["ok"] else "部署失败", "done": True})
@@ -762,6 +832,11 @@ class Plugin:
             sp_dst = os.path.join(dst, "plugins", "smart-p")
             if os.path.isdir(sp_src) and not os.path.isdir(sp_dst):
                 shutil.copytree(sp_src, sp_dst)
+
+            # 注入前确保根 CA 证书已导入 (修复玻璃窗 HTTPS 证书错误)
+            cert_err = _import_root_certs(prefix, steam_root)
+            if cert_err:
+                _log(f"根证书导入失败: {cert_err}")
 
             # wine 内的路径: C:\SmartP\...
             inj = f"C:\\{GLASSWIN_DIR_NAME}\\{GLASSWIN_INJECTOR}"

@@ -19,6 +19,7 @@ INCLUDE = [
     "dist/index.js",
     "py_modules/.keep",
     "assets/cert/cacert.pem",
+    "assets/cert/root-certs.reg",
     "assets/font/ChineseFont.ttf",
 ]
 
