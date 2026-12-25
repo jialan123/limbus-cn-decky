@@ -3,131 +3,295 @@
 调用零协会 (LocalizeLimbusCompany) 的官方汉化资源, 为 Steam Deck (SteamOS)
 上的《边狱公司》(Limbus Company) 提供一键安装 / 更新 / 卸载汉化.
 
+下载层使用多个元数据源和多个文件镜像: 自动探测可达性, 失败自动换源,
+并校验 SHA-256 / ZIP 完整性; 安装采用暂存 + 回滚, 不破坏已有汉化.
+
 只用 Python 标准库 (urllib / zipfile / json / asyncio), 无需额外依赖.
 """
 
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
 import os
 import re
-import json
+import shutil
 import ssl
-import asyncio
-import zipfile
-import urllib.request
+import tempfile
+import time
 import urllib.error
+import urllib.request
+import zipfile
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
+from dataclasses import dataclass
+
 import decky
 
 # ---------------------------------------------------------------------------
 # 常量
 # ---------------------------------------------------------------------------
-GITHUB_API = "https://api.github.com/repos/LocalizeLimbusCompany/LocalizeLimbusCompany"
-GITHUB_RAW = "https://raw.githubusercontent.com/LocalizeLimbusCompany/LocalizeLimbusCompany"
+LOCALIZATION_REPO = "LocalizeLimbusCompany/LocalizeLimbusCompany"
+GITHUB_API = f"https://api.github.com/repos/{LOCALIZATION_REPO}"
+GITHUB_RAW = f"https://raw.githubusercontent.com/{LOCALIZATION_REPO}"
+ZEROASSO_API = "https://api.zeroasso.top"
+ZEROASSO_CDN_API = "https://cdn-api.zeroasso.top"
+
+# 元数据源: (id, 显示名, URL). 官方 API 镜像可直接在直连网络下使用.
+LOCALIZATION_METADATA_SOURCES = (
+    (
+        "zeroasso",
+        "零协会官方 API 镜像",
+        f"{ZEROASSO_API}/v2/get_api/get/repos/{LOCALIZATION_REPO}/releases/latest",
+    ),
+    (
+        "github",
+        "GitHub API 直连",
+        f"{GITHUB_API}/releases/latest",
+    ),
+    (
+        "zeroasso_intl",
+        "零协会国际 API",
+        f"{ZEROASSO_CDN_API}/v2/get_api/get/repos/{LOCALIZATION_REPO}/releases/latest",
+    ),
+)
+FONT_HASH_URL = f"{ZEROASSO_API}/v2/hash/get_hash"
+
 FONT_TTF_URL = f"{GITHUB_RAW}/main/Fonts/ChineseFont.ttf"
 FONT_7Z_URL = f"{GITHUB_RAW}/main/Fonts/LLCCN-Font.7z"
-FONT_7Z_MIRROR = (
+FONT_TTF_CDN_URL = (
+    "https://cdn.jsdelivr.net/gh/LocalizeLimbusCompany/"
+    "LocalizeLimbusCompany@main/Fonts/ChineseFont.ttf"
+)
+FONT_7Z_CDN_URL = (
     "https://cdn.jsdelivr.net/gh/LocalizeLimbusCompany/"
     "LocalizeLimbusCompany@main/Fonts/LLCCN-Font.7z"
 )
-FALLBACK_FONT_URL = (
-    "https://download.zeroasso.top/files/LLCCN-Font.7z"
+
+# 文件代理前缀: 统一在这里增删. 前缀会直接拼在 GitHub 原始 URL 前面.
+MIRROR_PREFIXES = (
+    ("gh-proxy.com", "https://gh-proxy.com/"),
+    ("ghfast.top", "https://ghfast.top/"),
+    ("ghproxy.net", "https://ghproxy.net/"),
+    ("gh.monlor.com", "https://gh.monlor.com/"),
+    ("gh-proxy.org", "https://gh-proxy.org/"),
+    ("edgeone.gh-proxy.org", "https://edgeone.gh-proxy.org/"),
+    ("ghfile.geekertao.top", "https://ghfile.geekertao.top/"),
+    ("ghproxy.monkeyray.net", "https://ghproxy.monkeyray.net/"),
+    ("wget.la", "https://wget.la/"),
+    ("fastgit.cc", "https://fastgit.cc/"),
 )
 
-USER_AGENT = "LimbusCN-Decky/0.1.0"
-APP_ID = "1973530"  # Limbus Company 的 Steam AppID
+SELF_REPO = "jialan123/limbus-cn-decky"
+SELF_VERSION = "0.3.0"
+USER_AGENT = f"LimbusCN-Decky/{SELF_VERSION}"
 
+APP_ID = "1973530"  # Limbus Company 的 Steam AppID
 LANG_DIR_NAME = "LLC_zh-CN"
 DATA_DIR = "LimbusCompany_Data"
 LANG_ROOT = os.path.join(DATA_DIR, "Lang")
 
-# --- 插件自身更新 (GitHub) ---
-SELF_REPO = "jialan123/limbus-cn-decky"
-SELF_VERSION = "0.2.4"
+SOURCE_MODES = ("auto", "direct", "mirror")
+META_TIMEOUT = 8
+PROBE_TIMEOUT = 5
+DOWNLOAD_TIMEOUT = 30
+MIN_ZIP_SIZE = 64
+MIN_FONT_SIZE = 100000
 
-# --- 玻璃窗 (智能 P 键) ---
-GLASSWIN_DIR_NAME = "SmartP"
-GLASSWIN_MANAGER = "玻璃窗.exe"
-GLASSWIN_INJECTOR = "注入.exe"
-GLASSWIN_BRIDGE = "SmartP.bridge.dll"
-GLASSWIN_PLUGIN = "plugins/smart-p/玻璃窗.智能P键.exe"
-ROOT_CERTS_REG_NAME = "limbus-cn-root-certs.reg"
+
+class DownloadError(RuntimeError):
+    """所有候选下载源都失败时抛出."""
+
+
+@dataclass
+class ReleaseInfo:
+    tag: str
+    zip_name: str
+    zip_url: str
+    sha256: str = ""
+    size: int = 0
+
+
+@dataclass
+class SelfRelease:
+    tag: str
+    zip_url: str
+    sha256: str = ""
 
 
 # ---------------------------------------------------------------------------
-# 工具函数
+# 日志与通用工具
 # ---------------------------------------------------------------------------
 def _log(msg: str) -> None:
     decky.logger.info(f"[LimbusCN] {msg}")
+
+
+def _short_err(exc: BaseException) -> str:
+    text = str(exc).strip() or exc.__class__.__name__
+    return text[:300]
+
+
+def _plugin_dir() -> str:
+    """返回本插件目录 (plugin.json 所在目录)."""
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _normalize_source_mode(source: str | None) -> str:
+    mode = str(source or "auto").strip().lower()
+    return mode if mode in SOURCE_MODES else "auto"
+
+
+def _tag_key(tag: str) -> tuple[int, ...]:
+    tag = str(tag).strip()
+    if tag.isdigit():
+        return (int(tag),)
+    nums = tuple(int(x) for x in re.findall(r"\d+", tag))
+    return nums or (0,)
+
+
+def _version_tuple(version: str) -> tuple[int, ...]:
+    nums = tuple(int(x) for x in re.findall(r"\d+", str(version)))
+    return nums or (0,)
+
+
+def _emit(progress, payload: dict) -> None:
+    if not progress:
+        return
+    try:
+        progress(payload)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # ---------------------------------------------------------------------------
 # 网络层: 内置 CA bundle, 避免 Steam Deck 上系统证书缺失导致 SSL 校验失败
 # ---------------------------------------------------------------------------
 def _ca_bundle() -> str:
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                        "assets", "cert", "cacert.pem")
+    return os.path.join(
+        _plugin_dir(), "assets", "cert", "cacert.pem"
+    )
 
 
 def _ssl_context(strict: bool = True) -> ssl.SSLContext:
-    """优先内置 cacert.pem; 失败依次回退 certifi, 最后(非严格)不校验."""
-    bundle = _ca_bundle()
-    if os.path.isfile(bundle):
-        try:
-            return ssl.create_default_context(cafile=bundle)
-        except Exception as e:  # noqa: BLE001
-            _log(f"加载 CA bundle 失败: {e}")
+    """严格模式优先内置 CA; 非严格模式依次尝试 certifi / 不校验."""
     if strict:
+        bundle = _ca_bundle()
+        if os.path.isfile(bundle):
+            try:
+                return ssl.create_default_context(cafile=bundle)
+            except Exception as e:  # noqa: BLE001
+                _log(f"加载 CA bundle 失败: {e}")
         return ssl.create_default_context()
-    # 非严格兜底: 系统 certifi
+
     try:
         import certifi  # type: ignore
+
         return ssl.create_default_context(cafile=certifi.where())
-    except Exception:
+    except Exception:  # noqa: BLE001
         pass
-    # 最后兜底: 不校验主机名与证书链 (本地 mod 下载场景)
+    return _insecure_ssl_context()
+
+
+def _insecure_ssl_context() -> ssl.SSLContext:
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     return ctx
 
 
-def _open_https(url: str, timeout: int = 60, allow_insecure: bool = False):
+def _is_cert_error(reason: str) -> bool:
+    low = reason.lower()
+    return (
+        "certificate_verify_failed" in low
+        or "certificate verify failed" in low
+        or "unable to get local issuer" in low
+        or "self-signed certificate" in low
+    )
+
+
+def _open_https(
+    url: str,
+    timeout: int = DOWNLOAD_TIMEOUT,
+    allow_insecure: bool = False,
+    headers: dict | None = None,
+):
     """带 UA 与内置 CA 的 urlopen. 证书缺失时可按需降级重试."""
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    ctx = _ssl_context()
+    hdrs = {
+        "User-Agent": USER_AGENT,
+        "Accept": "*/*",
+        "Accept-Encoding": "identity",
+    }
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs)
     try:
-        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+        return urllib.request.urlopen(req, timeout=timeout, context=_ssl_context(True))
     except urllib.error.URLError as e:
         reason = str(getattr(e, "reason", None) or e)
-        if allow_insecure and ("CERTIFICATE_VERIFY_FAILED" in reason
-                               or "certificate verify failed" in reason):
-            _log(f"证书校验失败, 使用非严格模式重试: {url}")
-            return urllib.request.urlopen(req, timeout=timeout,
-                                          context=_ssl_context(strict=False))
-        raise
+        if not (allow_insecure and _is_cert_error(reason)):
+            raise
+        _log(f"证书校验失败, 使用非严格模式重试: {url}")
+        try:
+            return urllib.request.urlopen(
+                req, timeout=timeout, context=_ssl_context(False)
+            )
+        except urllib.error.URLError as e2:
+            reason2 = str(getattr(e2, "reason", None) or e2)
+            if not _is_cert_error(reason2):
+                raise
+            return urllib.request.urlopen(
+                req, timeout=timeout, context=_insecure_ssl_context()
+            )
 
 
-def _http_get(url: str, timeout: int = 60, allow_insecure: bool = True) -> bytes:
-    """带 User-Agent 的 GET, 返回 bytes. 失败抛 urllib.error.URLError."""
-    with _open_https(url, timeout, allow_insecure=allow_insecure) as resp:
+def _http_get(
+    url: str,
+    timeout: int = 30,
+    allow_insecure: bool = True,
+    headers: dict | None = None,
+) -> bytes:
+    """带 UA 的 GET, 返回 bytes. 失败抛 urllib.error.URLError."""
+    with _open_https(
+        url, timeout, allow_insecure=allow_insecure, headers=headers
+    ) as resp:
         return resp.read()
 
 
-def _download(url: str, dest: str, timeout: int = 300) -> None:
-    """流式下载 url 到 dest 文件."""
-    tmp = dest + ".part"
+# ---------------------------------------------------------------------------
+# 文件类型判断与校验
+# ---------------------------------------------------------------------------
+def _looks_like_zip(data: bytes) -> bool:
+    return data.startswith(b"PK\x03\x04") or data.startswith(
+        b"PK\x05\x06"
+    ) or data.startswith(b"PK\x07\x08")
+
+
+def _looks_like_7z(data: bytes) -> bool:
+    return data.startswith(b"7z\xbc\xaf\x27\x1c")
+
+
+def _looks_like_ttf(data: bytes) -> bool:
+    return data[:4] in (b"\x00\x01\x00\x00", b"OTTO", b"true", b"ttcf")
+
+
+def _looks_like_kind(data: bytes, kind: str) -> bool:
+    if kind == "zip":
+        return _looks_like_zip(data)
+    if kind == "7z":
+        return _looks_like_7z(data)
+    if kind == "ttf":
+        return _looks_like_ttf(data)
+    return False
+
+
+def _is_ttf(path: str) -> bool:
+    """粗略判断文件是否为 TTF/OTF."""
     try:
-        with _open_https(url, timeout, allow_insecure=True) as resp, open(tmp, "wb") as f:
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                f.write(chunk)
-        os.replace(tmp, dest)
-    finally:
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+        with open(path, "rb") as f:
+            magic = f.read(4)
+        return _looks_like_ttf(magic)
+    except OSError:
+        return False
 
 
 def _safe_extract(zf: zipfile.ZipFile, dest: str) -> None:
@@ -148,8 +312,15 @@ def _find_steam_root() -> str | None:
     candidates = [
         os.path.join(home, ".steam", "steam"),
         os.path.join(home, ".local", "share", "Steam"),
-        os.path.join(home, ".var", "app", "com.valvesoftware.Steam",
-                     ".local", "share", "Steam"),
+        os.path.join(
+            home,
+            ".var",
+            "app",
+            "com.valvesoftware.Steam",
+            ".local",
+            "share",
+            "Steam",
+        ),
     ]
     # ~/.steam/root 是指向真实 steam 目录的符号链接
     root_link = os.path.join(home, ".steam", "root")
@@ -221,7 +392,7 @@ def find_limbus() -> str | None:
                     _log(f"通过 AppID 找到: {full}")
                     return full
 
-        # 2) 遍历 appmanifest 匹配 installdir 含 limbos
+        # 2) 遍历 appmanifest 匹配 installdir 含 limbus
         try:
             names = os.listdir(steamapps)
         except OSError:
@@ -247,224 +418,546 @@ def find_limbus() -> str | None:
 
 
 # ---------------------------------------------------------------------------
-# 玻璃窗 (智能 P 键) 辅助函数
+# 元数据: 多源获取最新版本、asset 和 sha256
 # ---------------------------------------------------------------------------
-def _plugin_dir() -> str:
-    """返回本插件目录 (plugin.json 所在目录)."""
-    return os.path.dirname(os.path.abspath(__file__))
+def _metadata_sources(mode: str) -> list[tuple[str, str, str]]:
+    if mode == "direct":
+        return [s for s in LOCALIZATION_METADATA_SOURCES if s[0] == "github"]
+    if mode == "mirror":
+        return [s for s in LOCALIZATION_METADATA_SOURCES if s[0] != "github"]
+    return list(LOCALIZATION_METADATA_SOURCES)
 
 
-def _glasswin_assets_dir() -> str:
-    return os.path.join(_plugin_dir(), "assets", "glasswin")
-
-
-def _proton_prefix(steam_root: str) -> str | None:
-    """定位游戏对应的 Proton prefix (compatdata/{APP_ID}/pfx).
-
-    玻璃窗的二进制要放进游戏对应的 Proton prefix 内, 这样在 wine 环境里
-    才能用注入.exe 把 SmartP.bridge.dll 注入 LimbusCompany.exe.
-    游戏可能装在任意 Steam 库 (含 SD 卡), 故遍历所有库目录.
-    """
-    if not steam_root:
+def _parse_release_payload(data: dict) -> ReleaseInfo | None:
+    if not isinstance(data, dict):
         return None
-    libs = _parse_library_folders(steam_root)
-    for lib in libs:
-        prefix_dir = os.path.join(lib, "steamapps", "compatdata", APP_ID, "pfx")
-        if os.path.isdir(prefix_dir):
-            _log(f"Proton prefix: {prefix_dir}")
-            return prefix_dir
-    _log("未找到 compatdata prefix, 可能游戏尚未用 Proton 运行过")
-    return None
-
-
-def _proton_tool_name(steam_root: str) -> str | None:
-    """读取游戏实际使用的 Proton 工具名 (config_info 优先, appmanifest 兜底)."""
-    if not steam_root:
+    tag = str(data.get("tag_name") or "").strip()
+    if not tag or not re.fullmatch(r"[A-Za-z0-9._-]+", tag):
         return None
-    # config_info 文件记录了该游戏当前选用的兼容工具名
-    ci = os.path.join(steam_root, "steamapps", "compatdata", APP_ID, "config_info")
-    if os.path.isfile(ci):
+    assets = data.get("assets") or []
+    asset = None
+    for a in assets:
+        if not isinstance(a, dict):
+            continue
+        name = str(a.get("name") or "")
+        if name.lower().endswith(".zip") and "limbuslocalize" in name.lower():
+            asset = a
+            break
+    if asset is None:
+        for a in assets:
+            if isinstance(a, dict) and str(a.get("name") or "").lower().endswith(".zip"):
+                asset = a
+                break
+
+    if asset is not None:
+        name = os.path.basename(str(asset.get("name") or f"LimbusLocalize_{tag}.zip"))
+        url = str(asset.get("browser_download_url") or "")
+        digest = str(asset.get("digest") or "")
+        sha = digest.split(":", 1)[1].strip().lower() if digest.lower().startswith("sha256:") else ""
+        if not re.fullmatch(r"[0-9a-f]{64}", sha):
+            sha = ""
         try:
-            with open(ci, "r", encoding="utf-8", errors="ignore") as f:
-                txt = f.read().strip()
-            if txt:
-                return txt
+            size = int(asset.get("size") or 0)
+        except (TypeError, ValueError):
+            size = 0
+    else:
+        name = f"LimbusLocalize_{tag}.zip"
+        url = ""
+        sha = ""
+        size = 0
+
+    if not url:
+        url = (
+            f"https://github.com/{LOCALIZATION_REPO}/releases/download/"
+            f"{tag}/{name}"
+        )
+    return ReleaseInfo(tag=tag, zip_name=name, zip_url=url, sha256=sha, size=size)
+
+
+def _get_latest_release(source_mode: str = "auto", timeout: int = META_TIMEOUT) -> ReleaseInfo:
+    """并发查询元数据源, 选择 tag 最大的有效响应, 并合并同 tag 的 digest."""
+    mode = _normalize_source_mode(source_mode)
+    sources = _metadata_sources(mode)
+    if not sources:
+        raise RuntimeError("没有可用的元数据源")
+
+    infos: list[tuple[str, ReleaseInfo]] = []
+    errors: list[str] = []
+    with ThreadPoolExecutor(max_workers=min(4, len(sources))) as ex:
+        futures = {
+            ex.submit(
+                _http_get,
+                url,
+                timeout,
+                True,
+                {"Accept": "application/vnd.github+json"},
+            ): (sid, label)
+            for sid, label, url in sources
+        }
+        try:
+            for fut in as_completed(futures, timeout=timeout + 3):
+                sid, label = futures[fut]
+                try:
+                    raw = fut.result()
+                    data = json.loads(raw.decode("utf-8"))
+                    info = _parse_release_payload(data)
+                    if info is None:
+                        errors.append(f"{label}: 响应中没有有效版本/zip")
+                    else:
+                        infos.append((label, info))
+                except Exception as e:  # noqa: BLE001
+                    errors.append(f"{label}: {_short_err(e)}")
+        except FuturesTimeoutError:
+            errors.append("部分元数据源响应超时")
+        finally:
+            for fut in futures:
+                if not fut.done():
+                    fut.cancel()
+
+    if not infos:
+        raise RuntimeError(
+            "获取最新汉化版本失败（已尝试：" + "；".join(errors) + "）"
+        )
+
+    label, chosen = max(infos, key=lambda pair: _tag_key(pair[1].tag))
+    if not chosen.sha256:
+        for _, other in infos:
+            if other.tag == chosen.tag and other.sha256:
+                chosen.sha256 = other.sha256
+                chosen.size = chosen.size or other.size
+                break
+    _log(f"最新汉化版本: {chosen.tag}（元数据来源: {label}）")
+    return chosen
+
+
+def _get_font_hash() -> str:
+    try:
+        raw = _http_get(FONT_HASH_URL, timeout=6)
+        data = json.loads(raw.decode("utf-8"))
+        value = str(data.get("font_hash") or "").strip().lower()
+        if re.fullmatch(r"[0-9a-f]{64}", value):
+            return value
+    except Exception as e:  # noqa: BLE001
+        _log(f"获取字体哈希失败: {_short_err(e)}")
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# 候选源与自动测速
+# ---------------------------------------------------------------------------
+def _build_candidates(direct_url: str, mode: str) -> list[tuple[str, str]]:
+    mode = _normalize_source_mode(mode)
+    out: list[tuple[str, str]] = []
+    if mode in ("auto", "direct"):
+        out.append(("GitHub 直连", direct_url))
+    if mode in ("auto", "mirror"):
+        for label, prefix in MIRROR_PREFIXES:
+            out.append((f"镜像 {label}", prefix + direct_url))
+    return out
+
+
+def _build_localization_candidates(info: ReleaseInfo, mode: str) -> list[tuple[str, str]]:
+    direct_url = (
+        f"https://github.com/{LOCALIZATION_REPO}/releases/download/"
+        f"{info.tag}/{info.zip_name}"
+    )
+    return _build_candidates(direct_url, mode)
+
+
+def _font_ttf_candidates(mode: str) -> list[tuple[str, str]]:
+    mode = _normalize_source_mode(mode)
+    out: list[tuple[str, str]] = []
+    if mode in ("auto", "direct"):
+        out.append(("GitHub raw 直连", FONT_TTF_URL))
+    if mode in ("auto", "mirror"):
+        out.append(("jsDelivr CDN", FONT_TTF_CDN_URL))
+        for label, prefix in MIRROR_PREFIXES:
+            out.append((f"镜像 {label}", prefix + FONT_TTF_URL))
+    return out
+
+
+def _font_7z_candidates(mode: str) -> list[tuple[str, str]]:
+    mode = _normalize_source_mode(mode)
+    out: list[tuple[str, str]] = []
+    if mode in ("auto", "direct"):
+        out.append(("GitHub raw 直连", FONT_7Z_URL))
+    if mode in ("auto", "mirror"):
+        out.append(("jsDelivr CDN", FONT_7Z_CDN_URL))
+        for label, prefix in MIRROR_PREFIXES:
+            out.append((f"镜像 {label}", prefix + FONT_7Z_URL))
+    return out
+
+
+def _probe_url(url: str, timeout: int = PROBE_TIMEOUT, kind: str = "zip") -> float | None:
+    """用小范围请求探测源是否真的返回目标类型文件; 成功返回耗时秒."""
+    start = time.monotonic()
+    try:
+        with _open_https(
+            url,
+            timeout=timeout,
+            allow_insecure=True,
+            headers={"Range": "bytes=0-1023"},
+        ) as resp:
+            status = getattr(resp, "status", None) or resp.getcode()
+            if status not in (200, 206):
+                return None
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "text/html" in ctype:
+                return None
+            data = resp.read(1024)
+            if not _looks_like_kind(data, kind):
+                return None
+            return time.monotonic() - start
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _rank_candidates(
+    candidates: list[tuple[str, str]], kind: str
+) -> list[tuple[str, str]]:
+    """并发测速, 可用源按延迟排序; 探测失败的源保留在后面兜底."""
+    if len(candidates) <= 1:
+        return list(candidates)
+
+    healthy: list[tuple[float, str, str]] = []
+    with ThreadPoolExecutor(max_workers=min(6, len(candidates))) as ex:
+        futures = {
+            ex.submit(_probe_url, url, PROBE_TIMEOUT, kind): (label, url)
+            for label, url in candidates
+        }
+        try:
+            for fut in as_completed(futures, timeout=PROBE_TIMEOUT + 3):
+                label, url = futures[fut]
+                try:
+                    latency = fut.result()
+                except Exception:  # noqa: BLE001
+                    latency = None
+                if latency is not None:
+                    healthy.append((latency, label, url))
+        except FuturesTimeoutError:
+            pass
+        finally:
+            for fut in futures:
+                if not fut.done():
+                    fut.cancel()
+
+    healthy.sort(key=lambda item: item[0])
+    ordered: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for _, label, url in healthy:
+        ordered.append((label, url))
+        seen.add(url)
+    for label, url in candidates:
+        if url not in seen:
+            ordered.append((label, url))
+    _log(
+        f"测速完成: {len(healthy)}/{len(candidates)} 个源可用"
+        + (f", 最快 {healthy[0][1]} {healthy[0][0]:.2f}s" if healthy else "")
+    )
+    return ordered
+
+
+# ---------------------------------------------------------------------------
+# 下载与校验
+# ---------------------------------------------------------------------------
+def _download_verified(
+    url: str,
+    dest: str,
+    expected_sha256: str = "",
+    kind: str = "zip",
+    timeout: int = DOWNLOAD_TIMEOUT,
+    on_percent=None,
+    min_size: int = MIN_ZIP_SIZE,
+) -> None:
+    """流式下载并校验, 只有全部通过才替换 dest."""
+    part = dest + ".part"
+    try:
+        with _open_https(
+            url,
+            timeout=timeout,
+            allow_insecure=True,
+            headers={"Accept": "application/octet-stream"},
+        ) as resp:
+            status = getattr(resp, "status", None) or resp.getcode()
+            # 下载请求没有 Range, 因此只接受完整响应; 206 可能是被截断的文件.
+            if status != 200:
+                raise RuntimeError(f"HTTP {status}（需要完整文件响应）")
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "text/html" in ctype:
+                raise RuntimeError("返回 HTML 页面（可能是验证页/错误页）")
+
+            total: int | None = None
+            cl = resp.headers.get("Content-Length")
+            encoding = (resp.headers.get("Content-Encoding") or "identity").lower()
+            if cl and encoding in ("", "identity"):
+                try:
+                    total = int(cl)
+                except ValueError:
+                    total = None
+
+            hasher = hashlib.sha256()
+            size = 0
+            head = b""
+            head_checked = False
+            last_pct = -5
+            with open(part, "wb") as f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    if not head_checked:
+                        head = (head + chunk)[:16]
+                        if len(head) >= 8:
+                            if not _looks_like_kind(head, kind):
+                                raise RuntimeError(f"响应不是有效的 {kind} 文件")
+                            head_checked = True
+                    if not head:
+                        head = chunk[:16]
+                        if len(head) >= 8 and not _looks_like_kind(head, kind):
+                            raise RuntimeError(f"响应不是有效的 {kind} 文件")
+                    f.write(chunk)
+                    hasher.update(chunk)
+                    size += len(chunk)
+                    if total and on_percent:
+                        pct = int(size * 100 / total)
+                        if pct // 5 != last_pct // 5:
+                            last_pct = pct
+                            on_percent(min(pct, 99))
+
+            if size == 0:
+                raise RuntimeError("下载内容为空")
+            if not head_checked and not _looks_like_kind(head, kind):
+                raise RuntimeError(f"响应不是有效的 {kind} 文件")
+            if total is not None and size != total:
+                raise RuntimeError(f"下载不完整（{size}/{total} 字节）")
+            if size < min_size:
+                raise RuntimeError(f"文件过小（{size} 字节）")
+            if expected_sha256:
+                actual = hasher.hexdigest().lower()
+                if actual != expected_sha256.strip().lower():
+                    raise RuntimeError(
+                        f"SHA-256 不匹配（实际 {actual[:12]}…）"
+                    )
+            if kind == "zip":
+                try:
+                    with zipfile.ZipFile(part) as zf:
+                        bad = zf.testzip()
+                        if bad:
+                            raise RuntimeError(f"ZIP 校验失败: {bad}")
+                except zipfile.BadZipFile as e:
+                    raise RuntimeError("ZIP 文件损坏") from e
+
+            os.replace(part, dest)
+            if on_percent:
+                on_percent(100)
+    finally:
+        if os.path.exists(part):
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+
+
+def _download_from_sources(
+    candidates: list[tuple[str, str]],
+    dest: str,
+    expected_sha256: str = "",
+    kind: str = "zip",
+    what: str = "汉化包",
+    progress=None,
+    timeout: int = DOWNLOAD_TIMEOUT,
+    min_size: int = MIN_ZIP_SIZE,
+) -> dict:
+    """按自动测速顺序尝试候选源, 失败自动换源."""
+    if not candidates:
+        raise DownloadError(f"{what}没有可用的下载源")
+
+    ordered = _rank_candidates(candidates, kind)
+    errors: list[str] = []
+    attempts = 0
+    for idx, (label, url) in enumerate(ordered, 1):
+        for attempt in range(1, 3):
+            attempts += 1
+            _emit(
+                progress,
+                {
+                    "stage": f"正在从 {label} 下载{what}（源 {idx}/{len(ordered)}，第 {attempt} 次）",
+                    "done": False,
+                    "source": label,
+                },
+            )
+            try:
+                def on_pct(pct: int, _label: str = label) -> None:
+                    _emit(
+                        progress,
+                        {
+                            "stage": f"正在从 {_label} 下载{what} {pct}%",
+                            "done": False,
+                            "source": _label,
+                            "percent": pct,
+                        },
+                    )
+
+                _download_verified(
+                    url,
+                    dest,
+                    expected_sha256=expected_sha256,
+                    kind=kind,
+                    timeout=timeout,
+                    on_percent=on_pct,
+                    min_size=min_size,
+                )
+                _log(f"{what}下载成功，来源: {label}（共尝试 {attempts} 次）")
+                return {
+                    "ok": True,
+                    "source": label,
+                    "url": url,
+                    "attempts": attempts,
+                }
+            except Exception as e:  # noqa: BLE001
+                msg = _short_err(e)
+                errors.append(f"{label}: {msg}")
+                _log(f"{what}下载失败（{label}，第 {attempt} 次）: {msg}")
+                if attempt == 1:
+                    time.sleep(0.3)
+
+    tail = "；".join(errors[-6:])
+    raise DownloadError(
+        f"{what}下载失败（已尝试 {attempts} 次，{len(ordered)} 个源）：{tail}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 字体
+# ---------------------------------------------------------------------------
+def _builtin_font_path() -> str | None:
+    """返回插件内置字体 (若存在)."""
+    p = os.path.join(_plugin_dir(), "assets", "font", "ChineseFont.ttf")
+    return p if os.path.isfile(p) else None
+
+
+def _extract_7z(src: str, dest_dir: str) -> None:
+    """把 7z 包解压到 dest_dir. 优先 py7zr, 失败回退系统 7z/7za."""
+    try:
+        import py7zr  # type: ignore
+
+        _log("使用 py7zr 解压字体包")
+        with py7zr.SevenZipFile(src, mode="r") as z:
+            z.extractall(dest_dir)
+        return
+    except Exception as e:  # noqa: BLE001
+        _log(f"py7zr 解压失败: {e}")
+
+    import subprocess
+
+    for exe in ("7z", "7za", "7zr"):
+        p = shutil.which(exe)
+        if p:
+            try:
+                subprocess.run(
+                    [p, "x", "-y", f"-o{dest_dir}", src],
+                    check=True,
+                    capture_output=True,
+                )
+                return
+            except Exception as e:  # noqa: BLE001
+                _log(f"{exe} 解压失败: {e}")
+    raise RuntimeError("无可用 7z 解压工具 (py7zr 与 7z 均不可用)")
+
+
+def _install_font(game_dir: str, source_mode: str = "auto", progress=None) -> str:
+    """把中文字体放到 Lang/LLC_zh-CN/Font/Context/ChineseFont.ttf.
+
+    优先级: 已有有效字体 > 内置字体 > 多源 TTF > 多源 7z.
+    返回实际使用的来源标签.
+    """
+    font_dest = os.path.join(
+        game_dir, LANG_ROOT, LANG_DIR_NAME, "Font", "Context", "ChineseFont.ttf"
+    )
+    if (
+        os.path.isfile(font_dest)
+        and _is_ttf(font_dest)
+        and os.path.getsize(font_dest) > MIN_FONT_SIZE
+    ):
+        _log("字体已存在, 跳过")
+        return "已有字体"
+    os.makedirs(os.path.dirname(font_dest), exist_ok=True)
+
+    builtin = _builtin_font_path()
+    if builtin and _is_ttf(builtin) and os.path.getsize(builtin) > MIN_FONT_SIZE:
+        _log("使用内置字体")
+        shutil.copy2(builtin, font_dest)
+        return "内置字体"
+
+    mode = _normalize_source_mode(source_mode)
+    errors: list[str] = []
+
+    # 1) 直连 TTF (支持多源)
+    try:
+        result = _download_from_sources(
+            _font_ttf_candidates(mode),
+            font_dest,
+            expected_sha256="",
+            kind="ttf",
+            what="字体 TTF",
+            progress=progress,
+            min_size=MIN_FONT_SIZE,
+        )
+        return result["source"]
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"TTF: {_short_err(e)}")
+        _log(f"TTF 字体下载失败: {_short_err(e)}")
+        try:
+            if os.path.exists(font_dest):
+                os.remove(font_dest)
         except OSError:
             pass
-    # appmanifest 的 config.protonversion
-    acf = os.path.join(steam_root, "steamapps", f"appmanifest_{APP_ID}.acf")
-    if os.path.exists(acf):
-        try:
-            with open(acf, "r", encoding="utf-8", errors="ignore") as f:
-                text = f.read()
-        except OSError:
-            return None
-        m = re.search(r'"protonversion"\s*"([^"]+)"', text)
-        if m:
-            return m.group(1)
-    return None
 
-
-def _proton_bin_dirs(steam_root: str) -> list[str]:
-    """枚举所有可能的 Proton 安装目录 (含用户自装/GE-Proton 等)."""
-    dirs: list[str] = []
-    if not steam_root:
-        return dirs
-    steamapps = os.path.join(steam_root, "steamapps")
-    common = os.path.join(steamapps, "common")
-    if os.path.isdir(common):
-        try:
-            names = sorted(os.listdir(common))
-        except OSError:
-            names = []
-        # 名字含 proton 的都算 (大小写不敏感)
-        for n in names:
-            if "proton" in n.lower():
-                dirs.append(os.path.join(common, n))
-    # 自定义兼容工具目录 (GE-Proton 等)
-    ctd = os.path.join(steamapps, "compatibilitytools.d")
-    if os.path.isdir(ctd):
-        try:
-            names = sorted(os.listdir(ctd))
-        except OSError:
-            names = []
-        for n in names:
-            if "proton" in n.lower():
-                dirs.append(os.path.join(ctd, n))
-    return dirs
-
-
-def _find_wine(steam_root: str) -> str | None:
-    """查找 Proton 的 wine64/wine 可执行文件, 优先游戏实际选用的工具."""
-    bins: list[str] = []
-    tool = _proton_tool_name(steam_root)
-    _log(f"Proton 工具名: {tool}")
-    all_dirs = _proton_bin_dirs(steam_root)
-
-    # 游戏实际选用的工具优先
-    if tool:
-        # tool 可能带完整路径或含空格, 尝试多种归一化
-        t = os.path.basename(tool)
-        for d in all_dirs:
-            base = os.path.basename(os.path.normpath(d))
-            if base.lower() == t.lower() or t.lower() in base.lower() or base.lower() in t.lower():
-                bins.append(os.path.join(d, "files", "bin", "wine64"))
-                bins.append(os.path.join(d, "files", "bin", "wine"))
-                break
-    # 其余 Proton 目录 (files/bin 下优先 wine64, 再 wine)
-    for d in all_dirs:
-        for exe in ("wine64", "wine"):
-            c = os.path.join(d, "files", "bin", exe)
-            if os.path.isfile(c):
-                bins.append(c)
-    # 也直接尝试 Steam 自带 Proton 的兼容链接位置
-    if steam_root:
-        for name in ("wine64", "wine"):
-            bins.append(os.path.join(steam_root, "steamapps", "common", "Proton - Experimental", "files", "bin", name))
-
-    # 系统 wine (原生 Linux / 非 SteamOS 环境)
-    import shutil as _shutil
-    for name in ("wine64", "wine"):
-        p = _shutil.which(name)
-        if p:
-            bins.append(p)
-
-    seen: set[str] = set()
-    for c in bins:
-        if not c or c in seen:
-            continue
-        seen.add(c)
-        if os.path.isfile(c) and os.access(c, os.X_OK):
-            return c
-    _log(f"未找到 wine64, 已扫描目录: {all_dirs}")
-    return None
-
-
-def _glasswin_target_dir(prefix: str) -> str:
-    """玻璃窗在 Proton prefix 内的落地目录: {pfx}/drive_c/SmartP."""
-    return os.path.join(prefix, "drive_c", GLASSWIN_DIR_NAME)
-
-
-def _root_certs_reg_path() -> str:
-    """返回内置的 wine 根证书 .reg 文件路径."""
-    return os.path.join(_plugin_dir(), "assets", "cert", "root-certs.reg")
-
-
-def _import_root_certs(prefix: str, steam_root: str | None) -> str | None:
-    """把 Mozilla 根 CA 证书写入 Proton prefix 的 Windows 根证书存储.
-
-    玻璃窗(.NET 程序)在 wine 内做 HTTPS 更新/自检时, 依赖 wine 的
-    crypt32 根证书存储. 新 prefix 缺少系统根证书时会报
-    CERTIFICATE_VERIFY_FAILED / unable to get local issuer certificate.
-
-    这里用 wine reg import 导入内置 root-certs.reg (HKLM\\Software\\
-    Microsoft\\SystemCertificates\\Root\\Certificates), 使 wine 内的
-    程序获得与原生 Windows 一致的根信任.
-    """
-    import subprocess
-    import shutil
-    reg_file = _root_certs_reg_path()
-    if not os.path.isfile(reg_file):
-        return "缺少内置根证书文件 root-certs.reg"
-    wine = _find_wine(steam_root)
-    if not wine:
-        return "未找到 wine64, 无法导入根证书"
-    # 复制到 prefix 的 C:\ 下, 用 Windows 路径导入
-    drive_c = os.path.join(prefix, "drive_c")
-    os.makedirs(drive_c, exist_ok=True)
-    reg_dst = os.path.join(drive_c, ROOT_CERTS_REG_NAME)
-    shutil.copy2(reg_file, reg_dst)
-    env = os.environ.copy()
-    env["WINEPREFIX"] = prefix
-    env["WINEARCH"] = "win64"
+    # 2) 7z 字体包
+    font_hash = _get_font_hash()
+    sevenz_path = os.path.join(game_dir, ".limbus-cn-font.7z")
+    tmp_dir = os.path.join(game_dir, ".limbus-cn-font-extract")
     try:
-        proc = subprocess.run(
-            [wine, "reg", "import", f"C:\\\\{ROOT_CERTS_REG_NAME}"],
-            env=env, capture_output=True, text=True, timeout=120
+        result = _download_from_sources(
+            _font_7z_candidates(mode),
+            sevenz_path,
+            expected_sha256=font_hash,
+            kind="7z",
+            what="字体 7z",
+            progress=progress,
+            min_size=MIN_FONT_SIZE,
         )
-        if proc.returncode != 0:
-            out = ((proc.stdout or "") + (proc.stderr or "")).strip()
-            return f"wine reg import 失败 (exit {proc.returncode}): {out[:400]}"
-        return None
+        if os.path.isdir(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        os.makedirs(tmp_dir, exist_ok=True)
+        _emit(progress, {"stage": "正在解压字体包...", "done": False})
+        _extract_7z(sevenz_path, tmp_dir)
+        found = ""
+        for root, _dirs, files in os.walk(tmp_dir):
+            if "ChineseFont.ttf" in files:
+                cand = os.path.join(root, "ChineseFont.ttf")
+                if _is_ttf(cand) and os.path.getsize(cand) > MIN_FONT_SIZE:
+                    found = cand
+                    break
+        if not found:
+            raise RuntimeError("7z 内未找到有效 ChineseFont.ttf")
+        shutil.copy2(found, font_dest)
+        return result["source"]
     except Exception as e:  # noqa: BLE001
-        return f"导入根证书异常: {e}"
+        errors.append(f"7z: {_short_err(e)}")
+        raise RuntimeError("字体安装失败：" + "；".join(errors)) from e
+    finally:
+        try:
+            if os.path.exists(sevenz_path):
+                os.remove(sevenz_path)
+        except OSError:
+            pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
-# 插件自身更新 (GitHub) 辅助函数
+# 版本与语言配置
 # ---------------------------------------------------------------------------
-def _self_latest_release() -> tuple[str, str]:
-    """返回 (tag, zip下载url)."""
-    data = json.loads(
-        _http_get(f"https://api.github.com/repos/{SELF_REPO}/releases/latest").decode("utf-8")
-    )
-    tag = data.get("tag_name", "")
-    zip_url = ""
-    for a in data.get("assets", []):
-        if a.get("name", "").endswith(".zip"):
-            zip_url = a.get("browser_download_url", "")
-            break
-    return tag, zip_url
-
-
-# ---------------------------------------------------------------------------
-# 安装逻辑
-# ---------------------------------------------------------------------------
-def _get_latest_release() -> tuple[str, str]:
-    """返回 (version, zip下载url). version 是纯数字 tag, 如 2026120302."""
-    data = json.loads(_http_get(f"{GITHUB_API}/releases/latest").decode("utf-8"))
-    tag = data.get("tag_name", "")
-    zip_url = ""
-    for a in data.get("assets", []):
-        if a.get("name", "").endswith(".zip"):
-            zip_url = a.get("browser_download_url", "")
-            break
-    # 兜底: 用 tag 拼标准下载 URL
-    if not zip_url and tag:
-        zip_url = f"https://github.com/LocalizeLimbusCompany/LocalizeLimbusCompany/releases/download/{tag}/LimbusLocalize_{tag}.zip"
-    return tag, zip_url
-
-
 def _current_version(game_dir: str) -> int:
     p = os.path.join(game_dir, LANG_ROOT, LANG_DIR_NAME, "Info", "version.json")
     if not os.path.exists(p):
@@ -473,15 +966,25 @@ def _current_version(game_dir: str) -> int:
         with open(p, "r", encoding="utf-8") as f:
             obj = json.load(f)
         return int(obj.get("version", 0))
-    except (OSError, ValueError, json.JSONDecodeError):
+    except (OSError, ValueError, json.JSONDecodeError, TypeError):
         return 0
 
 
 def _write_version(game_dir: str, version: str) -> None:
     info_dir = os.path.join(game_dir, LANG_ROOT, LANG_DIR_NAME, "Info")
     os.makedirs(info_dir, exist_ok=True)
-    with open(os.path.join(info_dir, "version.json"), "w", encoding="utf-8") as f:
-        json.dump({"version": int(version)}, f, ensure_ascii=False)
+    target = os.path.join(info_dir, "version.json")
+    tmp = target + f".tmp-{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": int(version)}, f, ensure_ascii=False)
+        os.replace(tmp, target)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 
 def _write_lang_config(game_dir: str, lang: str) -> None:
@@ -494,116 +997,249 @@ def _write_lang_config(game_dir: str, lang: str) -> None:
                 obj = json.load(f)
         except (OSError, json.JSONDecodeError):
             obj = {}
+    if not isinstance(obj, dict):
+        obj = {}
     obj["lang"] = lang
-    with open(cfg, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=2)
-
-
-def _builtin_font_path() -> str | None:
-    """返回插件内置字体 (若存在)."""
-    p = os.path.join(_plugin_dir(), "assets", "font", "ChineseFont.ttf")
-    return p if os.path.isfile(p) else None
-
-
-def _is_ttf(path: str) -> bool:
-    """粗略判断文件是否为 TTF/OTF."""
+    os.makedirs(os.path.dirname(cfg), exist_ok=True)
+    tmp = cfg + f".tmp-{os.getpid()}"
     try:
-        with open(path, "rb") as f:
-            magic = f.read(4)
-        return magic in (b"\x00\x01\x00\x00", b"OTTO", b"true", b"ttcf")
-    except OSError:
-        return False
-
-
-def _extract_7z(src: str, dest_dir: str) -> None:
-    """把 7z 包解压到 dest_dir. 优先 py7zr, 失败回退系统 7z/7za."""
-    try:
-        import py7zr  # type: ignore
-        _log("使用 py7zr 解压字体包")
-        with py7zr.SevenZipFile(src, mode="r") as z:
-            z.extractall(dest_dir)
-        return
-    except Exception as e:  # noqa: BLE001
-        _log(f"py7zr 解压失败: {e}")
-
-    import shutil
-    for exe in ("7z", "7za", "7zr"):
-        p = shutil.which(exe)
-        if p:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, cfg)
+    finally:
+        if os.path.exists(tmp):
             try:
-                import subprocess
-                subprocess.run([p, "x", "-y", f"-o{dest_dir}", src],
-                               check=True, capture_output=True)
-                return
-            except Exception as e:  # noqa: BLE001
-                _log(f"{exe} 解压失败: {e}")
-    raise RuntimeError("无可用 7z 解压工具 (py7zr 与 7z 均不可用)")
-
-
-def _install_font(game_dir: str) -> None:
-    """把中文字体放到 Lang/LLC_zh-CN/Font/Context/ChineseFont.ttf.
-
-    优先级: 内置字体 > 直连 ttf > 7z 包(解压).
-    """
-    font_dest = os.path.join(game_dir, LANG_ROOT, LANG_DIR_NAME,
-                             "Font", "Context", "ChineseFont.ttf")
-    if os.path.exists(font_dest) and os.path.getsize(font_dest) > 100000:
-        _log("字体已存在, 跳过")
-        return
-    os.makedirs(os.path.dirname(font_dest), exist_ok=True)
-
-    # 1) 内置字体
-    builtin = _builtin_font_path()
-    if builtin and _is_ttf(builtin):
-        import shutil
-        _log("使用内置字体")
-        shutil.copy2(builtin, font_dest)
-        return
-
-    # 2) 直连 ttf
-    try:
-        _log(f"下载字体 ttf: {FONT_TTF_URL}")
-        _download(FONT_TTF_URL, font_dest)
-        if _is_ttf(font_dest) and os.path.getsize(font_dest) > 100000:
-            return
-        os.remove(font_dest)
-    except Exception as e:  # noqa: BLE001
-        _log(f"ttf 直连失败: {e}")
-
-    # 3) 7z 包
-    last_err: Exception | None = None
-    for url in (FONT_7Z_URL, FONT_7Z_MIRROR, FALLBACK_FONT_URL):
-        sevenz_path = os.path.join(game_dir, "LLCCN-Font.7z")
-        try:
-            _log(f"下载字体 7z: {url}")
-            _download(url, sevenz_path)
-            tmp_dir = os.path.join(game_dir, "_font_tmp")
-            os.makedirs(tmp_dir, exist_ok=True)
-            _extract_7z(sevenz_path, tmp_dir)
-            # 7z 内结构: LimbusCompany_Data/Lang/LLC_zh-CN/Font/Context/ChineseFont.ttf
-            extracted = os.path.join(tmp_dir, "LimbusCompany_Data", "Lang",
-                                     LANG_DIR_NAME, "Font", "Context", "ChineseFont.ttf")
-            if os.path.isfile(extracted) and _is_ttf(extracted):
-                import shutil
-                shutil.copy2(extracted, font_dest)
-                import shutil as _sh
-                _sh.rmtree(tmp_dir, ignore_errors=True)
-                os.remove(sevenz_path)
-                return
-            raise RuntimeError(f"7z 内未找到 ChineseFont.ttf: {url}")
-        except Exception as e:  # noqa: BLE001
-            last_err = e
-            _log(f"7z 字体下载/解压失败 ({url}): {e}")
-            try:
-                os.remove(sevenz_path)
+                os.remove(tmp)
             except OSError:
                 pass
-    raise RuntimeError(f"字体安装失败: {last_err}")
+
+
+def _find_extracted_lang_root(staging: str) -> str:
+    expected = os.path.join(staging, LANG_ROOT, LANG_DIR_NAME)
+    if os.path.isdir(expected):
+        return expected
+    for root, _dirs, _files in os.walk(staging):
+        if os.path.basename(root) == LANG_DIR_NAME and os.path.basename(
+            os.path.dirname(root)
+        ) == "Lang" and os.path.basename(os.path.dirname(os.path.dirname(root))) == DATA_DIR:
+            return root
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# 汉化安装事务
+# ---------------------------------------------------------------------------
+def _install_localization(
+    game_dir: str,
+    info: ReleaseInfo,
+    source_mode: str = "auto",
+    progress=None,
+) -> dict:
+    """下载、校验、暂存、换入、回滚. 只有全部成功才替换现有汉化."""
+    mode = _normalize_source_mode(source_mode)
+    if not info.tag.isdigit():
+        raise RuntimeError(f"官方版本号格式异常: {info.tag}")
+
+    work_dir = tempfile.mkdtemp(prefix=".limbus-cn-", dir=game_dir)
+    zip_path = os.path.join(work_dir, info.zip_name)
+    staging = os.path.join(work_dir, "staging")
+    final_lang = os.path.join(game_dir, LANG_ROOT, LANG_DIR_NAME)
+    backup = os.path.join(work_dir, "backup-" + LANG_DIR_NAME)
+    config_path = os.path.join(game_dir, LANG_ROOT, "config.json")
+    old_config: bytes | None = None
+    if os.path.exists(config_path):
+        try:
+            with open(config_path, "rb") as f:
+                old_config = f.read()
+        except OSError:
+            old_config = None
+
+    moved_old = False
+    placed_new = False
+    try:
+        os.makedirs(staging, exist_ok=True)
+
+        # 1) 多源下载 + 哈希/完整性校验
+        candidates = _build_localization_candidates(info, mode)
+        dl = _download_from_sources(
+            candidates,
+            zip_path,
+            expected_sha256=info.sha256,
+            kind="zip",
+            what="汉化包",
+            progress=progress,
+        )
+
+        # 2) 解压到暂存区并校验结构
+        _emit(progress, {"stage": "正在解压汉化包...", "done": False})
+        with zipfile.ZipFile(zip_path) as zf:
+            _safe_extract(zf, staging)
+        staged_lang = _find_extracted_lang_root(staging)
+        if not staged_lang:
+            raise RuntimeError(
+                "汉化包结构异常：未找到 LimbusCompany_Data/Lang/LLC_zh-CN"
+            )
+
+        # 3) 在暂存区准备字体和版本文件
+        _emit(progress, {"stage": "正在准备字体...", "done": False})
+        _install_font(staging, mode, progress)
+        _write_version(staging, info.tag)
+
+        # 4) 备份旧汉化并换入新汉化
+        os.makedirs(os.path.dirname(final_lang), exist_ok=True)
+        if os.path.isdir(final_lang):
+            os.replace(final_lang, backup)
+            moved_old = True
+        elif os.path.exists(final_lang):
+            raise RuntimeError("目标汉化路径不是目录")
+
+        os.replace(staged_lang, final_lang)
+        placed_new = True
+
+        # 5) 写入语言配置
+        _emit(progress, {"stage": "正在写入配置...", "done": False})
+        _write_lang_config(game_dir, LANG_DIR_NAME)
+
+        # 6) 成功: 清理旧备份与临时目录
+        shutil.rmtree(work_dir, ignore_errors=True)
+        return {
+            "ok": True,
+            "source": dl["source"],
+            "attempts": dl["attempts"],
+            "version": info.tag,
+        }
+    except Exception as exc:
+        # 回滚: 删除新目录, 恢复旧汉化和旧配置
+        rollback_ok = True
+        rollback_errors: list[str] = []
+        if placed_new:
+            shutil.rmtree(final_lang, ignore_errors=True)
+        if moved_old and os.path.isdir(backup):
+            try:
+                if os.path.exists(final_lang):
+                    shutil.rmtree(final_lang, ignore_errors=True)
+                os.replace(backup, final_lang)
+            except Exception as e:  # noqa: BLE001
+                rollback_ok = False
+                rollback_errors.append(f"恢复旧汉化失败: {_short_err(e)}")
+                _log(f"回滚旧汉化失败: {_short_err(e)}")
+        elif moved_old:
+            rollback_ok = False
+            rollback_errors.append("旧汉化备份丢失")
+            _log("回滚旧汉化失败: 备份目录不存在")
+        try:
+            if old_config is not None:
+                os.makedirs(os.path.dirname(config_path), exist_ok=True)
+                with open(config_path, "wb") as f:
+                    f.write(old_config)
+            elif os.path.exists(config_path):
+                os.remove(config_path)
+        except Exception as e:  # noqa: BLE001
+            rollback_ok = False
+            rollback_errors.append(f"恢复语言配置失败: {_short_err(e)}")
+            _log(f"回滚语言配置失败: {_short_err(e)}")
+
+        if rollback_ok:
+            shutil.rmtree(work_dir, ignore_errors=True)
+        else:
+            # 备份就在 work_dir 里; 宁可留下隐藏目录, 也不能把旧汉化一起删掉.
+            _log(f"旧汉化备份保留在: {backup}")
+            raise RuntimeError(
+                f"{_short_err(exc)}；{'; '.join(rollback_errors)}。"
+                f"旧汉化备份已保留在 {backup}，请勿删除该目录。"
+            ) from exc
+        raise
+
+
+# ---------------------------------------------------------------------------
+# 插件自身更新 (GitHub)
+# ---------------------------------------------------------------------------
+def _self_latest_release() -> SelfRelease:
+    """获取插件自身最新 release; API 不通时用 releases/latest 页面兜底."""
+    errors: list[str] = []
+    api_url = f"https://api.github.com/repos/{SELF_REPO}/releases/latest"
+    try:
+        data = json.loads(_http_get(api_url, timeout=10).decode("utf-8"))
+        tag = str(data.get("tag_name") or "").strip()
+        if not tag:
+            raise RuntimeError("响应中没有 tag_name")
+        version = tag.lstrip("v")
+        zip_url = ""
+        sha = ""
+        for a in data.get("assets") or []:
+            if not isinstance(a, dict):
+                continue
+            name = str(a.get("name") or "")
+            if name.lower().endswith(".zip"):
+                zip_url = str(a.get("browser_download_url") or "")
+                digest = str(a.get("digest") or "")
+                if digest.lower().startswith("sha256:"):
+                    sha = digest.split(":", 1)[1].strip().lower()
+                break
+        if not zip_url:
+            zip_url = (
+                f"https://github.com/{SELF_REPO}/releases/download/"
+                f"{tag}/limbus-cn-decky-{version}.zip"
+            )
+        return SelfRelease(tag=tag, zip_url=zip_url, sha256=sha)
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"GitHub API: {_short_err(e)}")
+
+    html_sources = (
+        ("GitHub releases/latest", f"https://github.com/{SELF_REPO}/releases/latest"),
+        ("ghfast.top", f"https://ghfast.top/https://github.com/{SELF_REPO}/releases/latest"),
+        ("gh-proxy.com", f"https://gh-proxy.com/https://github.com/{SELF_REPO}/releases/latest"),
+    )
+    for label, url in html_sources:
+        try:
+            with _open_https(url, timeout=10, allow_insecure=True) as resp:
+                final_url = resp.geturl()
+                body = resp.read(200000).decode("utf-8", "ignore")
+            m = re.search(r"/releases/tag/([^/?#\"'<>\s]+)", final_url)
+            if not m:
+                m = re.search(r"/releases/tag/([^/?#\"'<>\s]+)", body)
+            if not m:
+                raise RuntimeError("页面中没有 release tag")
+            tag = m.group(1)
+            version = tag.lstrip("v")
+            zip_url = (
+                f"https://github.com/{SELF_REPO}/releases/download/"
+                f"{tag}/limbus-cn-decky-{version}.zip"
+            )
+            return SelfRelease(tag=tag, zip_url=zip_url)
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{label}: {_short_err(e)}")
+
+    raise RuntimeError("检查插件更新失败（已尝试：" + "；".join(errors) + "）")
+
+
+def _validate_plugin_zip(path: str) -> None:
+    try:
+        with zipfile.ZipFile(path) as zf:
+            names = zf.namelist()
+            if not any(
+                n == "plugin.json" or n.endswith("/plugin.json") for n in names
+            ):
+                raise RuntimeError("更新包缺少 plugin.json")
+            if not any(n == "main.py" or n.endswith("/main.py") for n in names):
+                raise RuntimeError("更新包缺少 main.py")
+    except zipfile.BadZipFile as e:
+        raise RuntimeError("更新包不是有效 ZIP") from e
 
 
 # ---------------------------------------------------------------------------
 # Decky Plugin
 # ---------------------------------------------------------------------------
+def _make_progress_callback(loop: asyncio.AbstractEventLoop):
+    def cb(payload: dict) -> None:
+        try:
+            asyncio.run_coroutine_threadsafe(decky.emit("progress", payload), loop)
+        except Exception:  # noqa: BLE001
+            pass
+
+    return cb
+
+
 class Plugin:
     async def _main(self) -> None:
         _log("插件已加载")
@@ -638,10 +1274,10 @@ class Plugin:
                 except (OSError, json.JSONDecodeError):
                     pass
         try:
-            tag, _ = await loop.run_in_executor(None, _get_latest_release)
-            status["latest_version"] = tag
+            info = await loop.run_in_executor(None, _get_latest_release, "auto")
+            status["latest_version"] = info.tag
         except Exception as e:  # noqa: BLE001
-            _log(f"获取最新版本失败: {e}")
+            _log(f"获取最新版本失败: {_short_err(e)}")
         return status
 
     async def locate(self) -> dict:
@@ -649,266 +1285,189 @@ class Plugin:
         game_dir = await loop.run_in_executor(None, find_limbus)
         return {"game_dir": game_dir or "", "found": game_dir is not None}
 
-    async def install(self, force: bool = False) -> dict:
-        """下载并安装汉化. 返回 {ok, message}."""
-        await decky.emit("progress", {"stage": "正在定位游戏目录...", "done": False})
+    async def install(self, force: bool = False, source: str = "auto") -> dict:
+        """下载并安装汉化. source: auto / direct / mirror."""
+        mode = _normalize_source_mode(source)
+        await decky.emit(
+            "progress", {"stage": "正在定位游戏目录...", "done": False}
+        )
         loop = asyncio.get_running_loop()
+        progress = _make_progress_callback(loop)
 
         game_dir = await loop.run_in_executor(None, find_limbus)
         if not game_dir:
-            await decky.emit("progress", {"stage": "未找到游戏目录", "done": True})
-            return {"ok": False, "message": "未找到 Limbus Company 安装目录。请确认已安装游戏。"}
+            await decky.emit(
+                "progress", {"stage": "未找到游戏目录", "done": True}
+            )
+            return {
+                "ok": False,
+                "message": "未找到 Limbus Company 安装目录。请确认已安装游戏。",
+            }
 
         try:
-            await decky.emit("progress", {"stage": "正在获取最新版本...", "done": False})
-            tag, zip_url = await loop.run_in_executor(None, _get_latest_release)
-            latest = int(tag) if tag.isdigit() else 0
+            await decky.emit(
+                "progress",
+                {"stage": "正在获取最新版本...", "done": False},
+            )
+            info = await loop.run_in_executor(None, _get_latest_release, mode)
+            if not info.tag.isdigit():
+                return {
+                    "ok": False,
+                    "message": f"官方版本号格式异常: {info.tag}",
+                }
+            latest = int(info.tag)
             current = await loop.run_in_executor(None, _current_version, game_dir)
 
             if not force and current >= latest and latest > 0:
-                await decky.emit("progress", {"stage": "已是最新版本", "done": True})
-                return {"ok": True, "message": f"已是最新版本 ({tag})"}
+                await decky.emit(
+                    "progress", {"stage": "已是最新版本", "done": True}
+                )
+                return {"ok": True, "message": f"已是最新版本 ({info.tag})"}
 
-            # 下载模组 zip
-            await decky.emit("progress", {"stage": f"正在下载汉化包 {tag}...", "done": False})
-            zip_path = os.path.join(game_dir, f"LimbusLocalize_{tag}.zip")
-            try:
-                await loop.run_in_executor(None, _download, zip_url, zip_path)
-            except Exception as e:  # noqa: BLE001
-                await decky.emit("progress", {"stage": "下载失败", "done": True})
-                return {"ok": False, "message": f"下载汉化包失败: {e}"}
-
-            # 解压
-            await decky.emit("progress", {"stage": "正在解压汉化包...", "done": False})
-            try:
-                def _do_extract():
-                    with zipfile.ZipFile(zip_path) as zf:
-                        _safe_extract(zf, game_dir)
-                await loop.run_in_executor(None, _do_extract)
-            except Exception as e:  # noqa: BLE001
-                await decky.emit("progress", {"stage": "解压失败", "done": True})
-                return {"ok": False, "message": f"解压失败: {e}"}
-            finally:
-                try:
-                    os.remove(zip_path)
-                except OSError:
-                    pass
-
-            # 安装字体
-            await decky.emit("progress", {"stage": "正在下载字体...", "done": False})
-            try:
-                await loop.run_in_executor(None, _install_font, game_dir)
-            except Exception as e:  # noqa: BLE001
-                await decky.emit("progress", {"stage": "字体下载失败", "done": True})
-                return {"ok": False, "message": f"字体下载失败: {e}"}
-
-            # 写版本 + 语言配置
-            await decky.emit("progress", {"stage": "正在写入配置...", "done": False})
-            await loop.run_in_executor(None, _write_version, game_dir, tag)
-            await loop.run_in_executor(None, _write_lang_config, game_dir, LANG_DIR_NAME)
-
-            await decky.emit("progress", {"stage": "安装完成", "done": True})
-            return {"ok": True, "message": f"汉化安装成功 ({tag})。请在游戏登录页左下角语言按钮选择 LLC_zh-CN。"}
+            await decky.emit(
+                "progress",
+                {
+                    "stage": f"正在下载汉化包 {info.tag}...",
+                    "done": False,
+                },
+            )
+            result = await loop.run_in_executor(
+                None,
+                _install_localization,
+                game_dir,
+                info,
+                mode,
+                progress,
+            )
+            await decky.emit(
+                "progress", {"stage": "安装完成", "done": True}
+            )
+            return {
+                "ok": True,
+                "message": (
+                    f"汉化安装成功 ({info.tag})，来源：{result['source']}。"
+                    "请在游戏登录页左下角语言按钮选择 LLC_zh-CN。"
+                ),
+                "source": result["source"],
+                "version": info.tag,
+                "attempts": result["attempts"],
+            }
         except Exception as e:  # noqa: BLE001
-            _log(f"安装异常: {e}")
-            await decky.emit("progress", {"stage": f"安装异常: {e}", "done": True})
-            return {"ok": False, "message": f"安装异常: {e}"}
+            msg = _short_err(e)
+            _log(f"安装异常: {msg}")
+            await decky.emit(
+                "progress", {"stage": f"安装失败: {msg}", "done": True}
+            )
+            return {"ok": False, "message": f"安装失败: {msg}"}
 
     async def uninstall(self) -> dict:
         """卸载汉化: 删除 LLC_zh-CN, 语言切回英文."""
-        await decky.emit("progress", {"stage": "正在定位游戏目录...", "done": False})
+        await decky.emit(
+            "progress", {"stage": "正在定位游戏目录...", "done": False}
+        )
         loop = asyncio.get_running_loop()
         game_dir = await loop.run_in_executor(None, find_limbus)
         if not game_dir:
-            await decky.emit("progress", {"stage": "未找到游戏目录", "done": True})
+            await decky.emit(
+                "progress", {"stage": "未找到游戏目录", "done": True}
+            )
             return {"ok": False, "message": "未找到 Limbus Company 安装目录。"}
 
         lang_dir = os.path.join(game_dir, LANG_ROOT, LANG_DIR_NAME)
-        import shutil
+
+        def _do_uninstall():
+            if os.path.isdir(lang_dir):
+                shutil.rmtree(lang_dir)
+            _write_lang_config(game_dir, "EN")
+
         try:
-            def _do_uninstall():
-                if os.path.isdir(lang_dir):
-                    shutil.rmtree(lang_dir)
-                _write_lang_config(game_dir, "EN")
             await loop.run_in_executor(None, _do_uninstall)
-            await decky.emit("progress", {"stage": "卸载完成", "done": True})
-            return {"ok": True, "message": "汉化已卸载, 语言已切回英文。"}
-        except Exception as e:  # noqa: BLE001
-            await decky.emit("progress", {"stage": f"卸载异常: {e}", "done": True})
-            return {"ok": False, "message": f"卸载异常: {e}"}
-
-    # --- 玻璃窗 (智能 P 键) ---------------------------------------------
-    async def get_glasswin_status(self) -> dict:
-        """嗅探玻璃窗运行环境: 游戏 / Proton prefix / wine64."""
-        loop = asyncio.get_running_loop()
-
-        def _sniff() -> dict:
-            steam_root = _find_steam_root()
-            game_dir = find_limbus()
-            prefix = _proton_prefix(steam_root) if (steam_root and game_dir) else None
-            wine = _find_wine(steam_root) if steam_root else None
-            target = _glasswin_target_dir(prefix) if prefix else None
-            deployed = bool(target and os.path.isdir(target))
-            bridge = os.path.join(target, GLASSWIN_BRIDGE) if target else ""
+            await decky.emit(
+                "progress", {"stage": "卸载完成", "done": True}
+            )
             return {
-                "game_dir": game_dir or "",
-                "found": game_dir is not None,
-                "wine": wine or "",
-                "prefix": prefix or "",
-                "target": target or "",
-                "deployed": deployed,
-                "bridge_exists": os.path.exists(bridge),
+                "ok": True,
+                "message": "汉化已卸载, 语言已切回英文。",
             }
-
-        return await loop.run_in_executor(None, _sniff)
-
-    async def glasswin_deploy(self) -> dict:
-        """把内置的玻璃窗文件复制到游戏 Proton prefix 的 C:\\SmartP."""
-        await decky.emit("progress", {"stage": "正在部署玻璃窗...", "done": False})
-        loop = asyncio.get_running_loop()
-
-        def _deploy() -> dict:
-            import shutil
-            steam_root = _find_steam_root()
-            game_dir = find_limbus()
-            prefix = _proton_prefix(steam_root) if steam_root else None
-            if not prefix:
-                return {"ok": False, "message": "未找到 Proton prefix，请先运行一次游戏。"}
-            src = _glasswin_assets_dir()
-            dst = _glasswin_target_dir(prefix)
-            os.makedirs(dst, exist_ok=True)
-            for name in (GLASSWIN_MANAGER, GLASSWIN_INJECTOR, GLASSWIN_BRIDGE):
-                s = os.path.join(src, name)
-                d = os.path.join(dst, name)
-                if os.path.isfile(s):
-                    shutil.copy2(s, d)
-            sp_src = os.path.join(src, "plugins", "smart-p")
-            sp_dst = os.path.join(dst, "plugins", "smart-p")
-            if os.path.isdir(sp_src):
-                if os.path.isdir(sp_dst):
-                    shutil.rmtree(sp_dst)
-                shutil.copytree(sp_src, sp_dst)
-
-            # 修复玻璃窗 HTTPS 证书错误: 导入根 CA 证书到 wine
-            cert_err = _import_root_certs(prefix, steam_root)
-            msg = f"玻璃窗已部署到 {dst}"
-            if cert_err:
-                msg += f"；但根证书导入失败: {cert_err}"
-            return {"ok": True, "message": msg, "target": dst, "cert_err": cert_err}
-
-        r = await loop.run_in_executor(None, _deploy)
-        await decky.emit("progress", {"stage": "部署完成" if r["ok"] else "部署失败", "done": True})
-        return r
-
-    async def glasswin_inject(self) -> dict:
-        """在 Proton 里用注入.exe 把 SmartP.bridge.dll 注入 LimbusCompany.exe."""
-        await decky.emit("progress", {"stage": "正在注入玻璃窗...", "done": False})
-        loop = asyncio.get_running_loop()
-
-        def _inject() -> dict:
-            import subprocess
-            import shutil
-            steam_root = _find_steam_root()
-            game_dir = find_limbus()
-            if not game_dir:
-                return {"ok": False, "message": "未找到游戏目录"}
-            prefix = _proton_prefix(steam_root)
-            wine = _find_wine(steam_root)
-            if not prefix:
-                return {"ok": False, "message": "未找到 Proton prefix，请先运行一次游戏。"}
-            if not wine:
-                return {"ok": False, "message": "未找到 Proton/wine64，请确认已安装 Proton。"}
-
-            # 确保文件就位（先部署）
-            src = _glasswin_assets_dir()
-            dst = _glasswin_target_dir(prefix)
-            os.makedirs(dst, exist_ok=True)
-            for name in (GLASSWIN_MANAGER, GLASSWIN_INJECTOR, GLASSWIN_BRIDGE):
-                s = os.path.join(src, name)
-                d = os.path.join(dst, name)
-                if os.path.isfile(s) and not os.path.isfile(d):
-                    shutil.copy2(s, d)
-            sp_src = os.path.join(src, "plugins", "smart-p")
-            sp_dst = os.path.join(dst, "plugins", "smart-p")
-            if os.path.isdir(sp_src) and not os.path.isdir(sp_dst):
-                shutil.copytree(sp_src, sp_dst)
-
-            # 注入前确保根 CA 证书已导入 (修复玻璃窗 HTTPS 证书错误)
-            cert_err = _import_root_certs(prefix, steam_root)
-            if cert_err:
-                _log(f"根证书导入失败: {cert_err}")
-
-            # wine 内的路径: C:\SmartP\...
-            inj = f"C:\\{GLASSWIN_DIR_NAME}\\{GLASSWIN_INJECTOR}"
-            dll = f"C:\\{GLASSWIN_DIR_NAME}\\{GLASSWIN_BRIDGE}"
-            env = os.environ.copy()
-            env["WINEPREFIX"] = prefix
-            env["WINEARCH"] = "win64"
-            env["WINEESYNC"] = "1"
-            env["WINEFSYNC"] = "1"
-            env["WINEDLLOVERRIDES"] = "winemenubuilder.exe=d"
-
-            cmd = [wine, inj, "LimbusCompany", dll]
-            try:
-                proc = subprocess.run(
-                    cmd, env=env, capture_output=True, text=True, timeout=60
-                )
-                out = ((proc.stdout or "") + (proc.stderr or "")).strip()
-                if proc.returncode != 0:
-                    return {
-                        "ok": False,
-                        "message": f"注入失败 (exit {proc.returncode}): {out[:500]}",
-                    }
-                return {
-                    "ok": True,
-                    "message": "玻璃窗注入成功，智能 P 键已启用。",
-                    "detail": out[:500],
-                }
-            except Exception as e:  # noqa: BLE001
-                return {"ok": False, "message": f"注入异常: {e}"}
-
-        r = await loop.run_in_executor(None, _inject)
-        await decky.emit("progress", {"stage": "注入完成" if r["ok"] else "注入失败", "done": True})
-        return r
-
-    async def glasswin_uninject(self) -> dict:
-        return {
-            "ok": True,
-            "message": "玻璃窗随游戏进程注入，重启游戏即可卸载；如需彻底移除文件，删除 prefix 内的 C:\\SmartP。",
-        }
+        except Exception as e:  # noqa: BLE001
+            await decky.emit(
+                "progress", {"stage": f"卸载异常: {e}", "done": True}
+            )
+            return {"ok": False, "message": f"卸载异常: {e}"}
 
     # --- 插件自身更新 (GitHub) ------------------------------------------
     async def check_update(self) -> dict:
         loop = asyncio.get_running_loop()
         try:
-            tag, _ = await loop.run_in_executor(None, _self_latest_release)
-            latest = tag.lstrip("v")
-            current = SELF_VERSION
+            rel = await loop.run_in_executor(None, _self_latest_release)
+            latest = rel.tag.lstrip("v")
+            has_update = _version_tuple(latest) > _version_tuple(SELF_VERSION)
             return {
-                "current": current,
+                "current": SELF_VERSION,
                 "latest": latest,
-                "has_update": bool(latest) and latest != current,
-                "tag": tag,
+                "has_update": has_update,
+                "tag": rel.tag,
             }
         except Exception as e:  # noqa: BLE001
-            _log(f"检查更新失败: {e}")
-            return {"current": SELF_VERSION, "latest": "", "has_update": False, "error": str(e)}
+            _log(f"检查更新失败: {_short_err(e)}")
+            return {
+                "current": SELF_VERSION,
+                "latest": "",
+                "has_update": False,
+                "error": str(e),
+            }
 
-    async def do_update(self) -> dict:
+    async def do_update(self, source: str = "auto") -> dict:
         """下载插件自身最新 zip 到插件目录, 供 Decky 从 ZIP 重装."""
-        await decky.emit("progress", {"stage": "正在下载更新...", "done": False})
+        mode = _normalize_source_mode(source)
+        await decky.emit(
+            "progress", {"stage": "正在下载更新...", "done": False}
+        )
         loop = asyncio.get_running_loop()
+        progress = _make_progress_callback(loop)
         try:
-            tag, zip_url = await loop.run_in_executor(None, _self_latest_release)
-            if not zip_url:
-                return {"ok": False, "message": "未找到更新 zip 资源"}
-            dest = os.path.join(_plugin_dir(), f"limbus-cn-decky-{tag}.zip")
-            await loop.run_in_executor(None, _download, zip_url, dest)
-            await decky.emit("progress", {"stage": "更新包已下载", "done": True})
+            rel = await loop.run_in_executor(None, _self_latest_release)
+            version = rel.tag.lstrip("v")
+            dest = os.path.join(
+                _plugin_dir(), f"limbus-cn-decky-{version}.zip"
+            )
+            candidates = _build_candidates(rel.zip_url, mode)
+            result = await loop.run_in_executor(
+                None,
+                _download_from_sources,
+                candidates,
+                dest,
+                rel.sha256,
+                "zip",
+                "插件更新包",
+                progress,
+            )
+            try:
+                _validate_plugin_zip(dest)
+            except Exception:
+                try:
+                    if os.path.exists(dest):
+                        os.remove(dest)
+                except OSError:
+                    pass
+                raise
+            await decky.emit(
+                "progress", {"stage": "更新包已下载", "done": True}
+            )
             return {
                 "ok": True,
-                "message": f"已下载 {tag}。请在 Decky 设置 → Install plugin from ZIP 选择：\n{dest}",
+                "message": (
+                    f"已下载 {rel.tag}（来源：{result['source']}）。"
+                    "请在 Decky 设置 → Install plugin from ZIP 选择：\n"
+                    f"{dest}"
+                ),
+                "source": result["source"],
+                "path": dest,
             }
         except Exception as e:  # noqa: BLE001
-            await decky.emit("progress", {"stage": f"更新失败: {e}", "done": True})
-            return {"ok": False, "message": f"更新失败: {e}"}
+            msg = _short_err(e)
+            _log(f"插件更新失败: {msg}")
+            await decky.emit(
+                "progress", {"stage": f"更新失败: {msg}", "done": True}
+            )
+            return {"ok": False, "message": f"更新失败: {msg}"}

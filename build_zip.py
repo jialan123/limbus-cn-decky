@@ -19,28 +19,22 @@ INCLUDE = [
     "dist/index.js",
     "py_modules/.keep",
     "assets/cert/cacert.pem",
-    "assets/cert/root-certs.reg",
     "assets/font/ChineseFont.ttf",
 ]
 
 
-def collect_tree(subdir):
-    """递归收集某子目录下全部文件, 返回相对仓库根的 / 分隔路径。"""
-    base = os.path.join(ROOT, subdir)
-    out = []
-    for dirpath, _dirnames, filenames in os.walk(base):
-        for fn in filenames:
-            full = os.path.join(dirpath, fn)
-            rel = os.path.relpath(full, ROOT).replace("\\", "/")
-            out.append(rel)
-    return out
-
-
 def main():
     with open(os.path.join(ROOT, "package.json"), encoding="utf-8") as f:
-        version = json.load(f)["version"]
+        package = json.load(f)
+        version = package["version"]
 
-    files = INCLUDE + collect_tree("assets/glasswin")
+    with open(os.path.join(ROOT, "main.py"), encoding="utf-8") as f:
+        main_py = f.read()
+    if f'SELF_VERSION = "{version}"' not in main_py:
+        print("VERSION MISMATCH: main.py SELF_VERSION != package.json")
+        sys.exit(1)
+
+    files = list(INCLUDE)
     out = os.path.join(ROOT, f"{FOLDER}-{version}.zip")
 
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -59,12 +53,21 @@ def main():
             f"{FOLDER}/package.json",
             f"{FOLDER}/main.py",
             f"{FOLDER}/dist/index.js",
+            f"{FOLDER}/assets/font/ChineseFont.ttf",
+            f"{FOLDER}/assets/cert/cacert.pem",
         ]:
             assert required in names, f"缺少关键文件: {required}"
+        forbidden = [
+            name for name in names
+            if "glasswin" in name.lower()
+            or "root-certs" in name.lower()
+            or "smartp" in name.lower()
+        ]
+        assert not forbidden, f"zip 中仍包含已移除的玻璃窗资源: {forbidden}"
 
     print(f"OK: {out}")
     print(f"    {os.path.getsize(out)} bytes, {len(files)} files")
-    print("    验证通过: 含 package.json (type=module)")
+    print("    验证通过: 含 package.json (type=module)，无玻璃窗资源")
 
 
 if __name__ == "__main__":

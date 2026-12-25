@@ -16,6 +16,26 @@ import {
 import { useEffect, useState } from "react";
 import { FaLanguage } from "react-icons/fa";
 
+type DownloadMode = "auto" | "direct" | "mirror";
+
+const MODE_LABELS: Record<DownloadMode, string> = {
+  auto: "自动（推荐）",
+  direct: "GitHub 直连",
+  mirror: "仅镜像",
+};
+
+const MODE_DESCRIPTIONS: Record<DownloadMode, string> = {
+  auto: "自动测速，失败自动换源；VPN 与直连都适用",
+  direct: "只使用 github.com / raw.githubusercontent.com",
+  mirror: "只使用内置 GitHub 镜像，不走 GitHub 直连",
+};
+
+const NEXT_MODE: Record<DownloadMode, DownloadMode> = {
+  auto: "direct",
+  direct: "mirror",
+  mirror: "auto",
+};
+
 // ---- 后端 callable 声明 (汉化) ----------------------------------------
 const getStatus = callable<[], {
   game_dir: string;
@@ -28,33 +48,17 @@ const getStatus = callable<[], {
 
 const locate = callable<[], { game_dir: string; found: boolean }>("locate");
 
-const install = callable<[force: boolean], { ok: boolean; message: string }>("install");
+const install = callable<[force: boolean, source: DownloadMode], {
+  ok: boolean;
+  message: string;
+  source?: string;
+  version?: string;
+  attempts?: number;
+}>("install");
 
 const uninstall = callable<[], { ok: boolean; message: string }>("uninstall");
 
-// ---- 后端 callable 声明 (玻璃窗 / 更新) --------------------------------
-const getGlasswinStatus = callable<[], {
-  game_dir: string;
-  found: boolean;
-  wine: string;
-  prefix: string;
-  target: string;
-  deployed: boolean;
-  bridge_exists: boolean;
-}>("get_glasswin_status");
-
-const glasswinDeploy = callable<[], { ok: boolean; message: string; target?: string }>(
-  "glasswin_deploy"
-);
-
-const glasswinInject = callable<[], { ok: boolean; message: string; detail?: string }>(
-  "glasswin_inject"
-);
-
-const glasswinUninject = callable<[], { ok: boolean; message: string }>(
-  "glasswin_uninject"
-);
-
+// ---- 后端 callable 声明 (插件更新) ------------------------------------
 const checkUpdate = callable<[], {
   current: string;
   latest: string;
@@ -63,9 +67,19 @@ const checkUpdate = callable<[], {
   error?: string;
 }>("check_update");
 
-const doUpdate = callable<[], { ok: boolean; message: string }>("do_update");
+const doUpdate = callable<[source: DownloadMode], {
+  ok: boolean;
+  message: string;
+  source?: string;
+  path?: string;
+}>("do_update");
 
-type ProgressEvent = { stage: string; done: boolean };
+type ProgressEvent = {
+  stage: string;
+  done: boolean;
+  source?: string;
+  percent?: number;
+};
 
 function useProgress() {
   const [stage, setStage] = useState("");
@@ -80,12 +94,38 @@ function useProgress() {
   return { stage, setStage };
 }
 
-function HanhuaTab({ busy, setBusy, stage, setStage, refresh }: {
+function ModeButton({ mode, setMode, busy }: {
+  mode: DownloadMode;
+  setMode: (m: DownloadMode) => void;
+  busy: boolean;
+}) {
+  return (
+    <PanelSection title="下载源">
+      <PanelSectionRow>
+        <ButtonItem
+          layout="below"
+          disabled={busy}
+          onClick={() => setMode(NEXT_MODE[mode])}
+        >
+          当前：{MODE_LABELS[mode]}（点击切换）
+        </ButtonItem>
+      </PanelSectionRow>
+      <PanelSectionRow>
+        <div className={staticClasses.PanelSectionTitle}>
+          {MODE_DESCRIPTIONS[mode]}
+        </div>
+      </PanelSectionRow>
+    </PanelSection>
+  );
+}
+
+function HanhuaTab({ busy, setBusy, stage, setStage, refresh, mode }: {
   busy: boolean;
   setBusy: (b: boolean) => void;
   stage: string;
   setStage: (s: string) => void;
   refresh: () => Promise<any>;
+  mode: DownloadMode;
 }) {
   const [status, setStatus] = useState<{
     found: boolean;
@@ -109,7 +149,7 @@ function HanhuaTab({ busy, setBusy, stage, setStage, refresh }: {
     setBusy(true);
     setStage("准备中...");
     try {
-      const r = await install(force);
+      const r = await install(force, mode);
       toaster.toast({ title: r.ok ? "汉化安装完成" : "安装失败", body: r.message });
     } finally {
       setBusy(false);
@@ -234,131 +274,12 @@ function HanhuaTab({ busy, setBusy, stage, setStage, refresh }: {
   );
 }
 
-function GlasswinTab({ busy, setBusy, stage, setStage }: {
+function UpdateTab({ busy, setBusy, stage, setStage, mode }: {
   busy: boolean;
   setBusy: (b: boolean) => void;
   stage: string;
   setStage: (s: string) => void;
-}) {
-  const [st, setSt] = useState<{
-    game_dir: string;
-    found: boolean;
-    wine: string;
-    prefix: string;
-    target: string;
-    deployed: boolean;
-    bridge_exists: boolean;
-  } | null>(null);
-
-  const load = async () => {
-    setSt(await getGlasswinStatus());
-  };
-
-  useEffect(() => {
-    load();
-  }, []);
-
-  const onDeploy = async () => {
-    setBusy(true);
-    setStage("部署中...");
-    try {
-      const r = await glasswinDeploy();
-      toaster.toast({ title: r.ok ? "部署完成" : "部署失败", body: r.message });
-    } finally {
-      setBusy(false);
-      setStage("");
-      await load();
-    }
-  };
-
-  const onInject = async () => {
-    setBusy(true);
-    setStage("注入中...");
-    try {
-      const r = await glasswinInject();
-      toaster.toast({ title: r.ok ? "注入成功" : "注入失败", body: r.message });
-    } finally {
-      setBusy(false);
-      setStage("");
-      await load();
-    }
-  };
-
-  const onUninject = async () => {
-    const r = await glasswinUninject();
-    toaster.toast({ title: "提示", body: r.message });
-  };
-
-  return (
-    <div>
-      <PanelSection title="玻璃窗 · 智能 P 键">
-        <PanelSectionRow>
-          <Field
-            label="游戏"
-            description={st?.game_dir || (st?.found === false ? "未找到" : "检测中...")}
-          />
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <Field label="Proton prefix" description={st?.prefix || "未找到 (需先运行一次游戏)"} />
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <Field label="wine64" description={st?.wine || "未找到 Proton/wine64"} />
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <Field
-            label="部署状态"
-            description={st?.deployed ? "已部署" : "未部署"}
-          />
-        </PanelSectionRow>
-
-        {busy && (
-          <PanelSectionRow>
-            <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-              <Spinner />
-              <span>{stage}</span>
-            </div>
-          </PanelSectionRow>
-        )}
-
-        <PanelSectionRow>
-          <ButtonItem layout="below" disabled={busy} onClick={onDeploy}>
-            1. 部署玻璃窗文件
-          </ButtonItem>
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ButtonItem layout="below" disabled={busy || !st?.deployed} onClick={onInject}>
-            2. 注入智能 P 键 (需游戏已启动)
-          </ButtonItem>
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ButtonItem layout="below" disabled={busy} onClick={onUninject}>
-            卸载 (重启游戏即移除)
-          </ButtonItem>
-        </PanelSectionRow>
-      </PanelSection>
-
-      <PanelSection title="说明">
-        <PanelSectionRow>
-          <div className={staticClasses.PanelSectionTitle}>
-            玻璃窗为《边狱巴士》Windows x64 插件管理器，「智能 P 键」提供自动选招、拼点与守备。
-            本插件通过 Proton 的 wine64 调用内置注入器，把 SmartP.bridge.dll 注入游戏进程。
-          </div>
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <div className={staticClasses.PanelSectionTitle}>
-            步骤：先运行一次游戏生成 Proton prefix → 部署文件 → 启动游戏后点注入。
-          </div>
-        </PanelSectionRow>
-      </PanelSection>
-    </div>
-  );
-}
-
-function UpdateTab({ busy, setBusy, stage, setStage }: {
-  busy: boolean;
-  setBusy: (b: boolean) => void;
-  stage: string;
-  setStage: (s: string) => void;
+  mode: DownloadMode;
 }) {
   const [st, setSt] = useState<{
     current: string;
@@ -392,7 +313,7 @@ function UpdateTab({ busy, setBusy, stage, setStage }: {
     setBusy(true);
     setStage("下载中...");
     try {
-      const r = await doUpdate();
+      const r = await doUpdate(mode);
       toaster.toast({ title: r.ok ? "更新包已下载" : "更新失败", body: r.message });
     } finally {
       setBusy(false);
@@ -450,7 +371,8 @@ function UpdateTab({ busy, setBusy, stage, setStage }: {
 }
 
 function Content() {
-  const [tab, setTab] = useState<"hanhua" | "glasswin" | "update">("hanhua");
+  const [tab, setTab] = useState<"hanhua" | "update">("hanhua");
+  const [mode, setMode] = useState<DownloadMode>("auto");
   const [busy, setBusy] = useState(false);
   const { stage, setStage } = useProgress();
 
@@ -471,13 +393,6 @@ function Content() {
             <ButtonItem
               layout="below"
               disabled={busy}
-              onClick={() => setTab("glasswin")}
-            >
-              {tab === "glasswin" ? "▶ 玻璃窗" : "玻璃窗"}
-            </ButtonItem>
-            <ButtonItem
-              layout="below"
-              disabled={busy}
               onClick={() => setTab("update")}
             >
               {tab === "update" ? "▶ 更新" : "更新"}
@@ -486,14 +401,20 @@ function Content() {
         </PanelSectionRow>
       </PanelSection>
 
+      <ModeButton mode={mode} setMode={setMode} busy={busy} />
+
       {tab === "hanhua" && (
-        <HanhuaTab busy={busy} setBusy={setBusy} stage={stage} setStage={setStage} refresh={refresh} />
-      )}
-      {tab === "glasswin" && (
-        <GlasswinTab busy={busy} setBusy={setBusy} stage={stage} setStage={setStage} />
+        <HanhuaTab
+          busy={busy}
+          setBusy={setBusy}
+          stage={stage}
+          setStage={setStage}
+          refresh={refresh}
+          mode={mode}
+        />
       )}
       {tab === "update" && (
-        <UpdateTab busy={busy} setBusy={setBusy} stage={stage} setStage={setStage} />
+        <UpdateTab busy={busy} setBusy={setBusy} stage={stage} setStage={setStage} mode={mode} />
       )}
     </div>
   );
@@ -509,7 +430,7 @@ export default definePlugin(() => {
 
   return {
     name: "边狱公司汉化",
-    titleView: <>边狱公司汉化 + 玻璃窗</>,
+    titleView: <>边狱公司汉化</>,
     content: <Content />,
     icon: <FaLanguage />,
     onDismount() {

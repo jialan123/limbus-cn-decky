@@ -5,7 +5,7 @@
   "api_version": 1,
   "publish": {
     "tags": ["limbus", "localization", "chinese", "汉化", "边狱公司"],
-    "description": "一键为 Steam Deck 上的边狱公司 (Limbus Company) 安装零协会汉化。",
+    "description": "一键为 Steam Deck 上的边狱公司 (Limbus Company) 安装零协会汉化，支持多源自动切换。",
     "image": "https://opengraph.githubassets.com/1/LocalizeLimbusCompany/LocalizeLimbusCompany"
   }
 }
