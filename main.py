@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import glob
 import hashlib
 import json
 import os
@@ -83,7 +84,7 @@ MIRROR_PREFIXES = (
 )
 
 SELF_REPO = "jialan123/limbus-cn-decky"
-SELF_VERSION = "0.3.0"
+SELF_VERSION = "0.3.1"
 USER_AGENT = f"LimbusCN-Decky/{SELF_VERSION}"
 
 APP_ID = "1973530"  # Limbus Company 的 Steam AppID
@@ -307,48 +308,170 @@ def _safe_extract(zf: zipfile.ZipFile, dest: str) -> None:
 # ---------------------------------------------------------------------------
 # 游戏目录定位 (SteamOS)
 # ---------------------------------------------------------------------------
-def _find_steam_root() -> str | None:
-    home = os.path.expanduser("~")
-    candidates = [
-        os.path.join(home, ".steam", "steam"),
-        os.path.join(home, ".local", "share", "Steam"),
-        os.path.join(
-            home,
-            ".var",
-            "app",
-            "com.valvesoftware.Steam",
-            ".local",
-            "share",
-            "Steam",
-        ),
-    ]
-    # ~/.steam/root 是指向真实 steam 目录的符号链接
-    root_link = os.path.join(home, ".steam", "root")
-    if os.path.islink(root_link):
-        real = os.path.realpath(root_link)
-        if real not in candidates:
-            candidates.insert(0, real)
-    for c in candidates:
-        if os.path.isdir(os.path.join(c, "steamapps")):
-            return c
+def _home_candidates() -> list[str]:
+    """返回可能的用户家目录, 优先使用 Decky 提供的真实用户目录.
+
+    Decky 的后端进程在部分版本/系统上以 root 运行, 此时 HOME 或
+    os.path.expanduser("~") 可能是 /root, 不能代表安装 Steam 的用户.
+    DECKY_USER_HOME 才是可靠的来源; 同时保留 HOME/pwd 兜底.
+    """
+    raw: list[str] = []
+    for key in ("DECKY_USER_HOME",):
+        value = os.environ.get(key)
+        if value:
+            raw.append(value)
+        value = getattr(decky, key, None)
+        if isinstance(value, str) and value:
+            raw.append(value)
+
+    user = os.environ.get("DECKY_USER") or getattr(decky, "DECKY_USER", None)
+    if isinstance(user, str) and user:
+        try:
+            import pwd  # type: ignore
+
+            raw.append(pwd.getpwnam(user).pw_dir)
+        except (ImportError, KeyError, OSError):
+            pass
+        raw.append(os.path.join("/home", user))
+
+    raw.append(os.environ.get("HOME") or "")
+    try:
+        import pwd  # type: ignore
+
+        raw.append(pwd.getpwuid(os.getuid()).pw_dir)
+    except (ImportError, KeyError, OSError):
+        pass
+    raw.append(os.path.expanduser("~"))
+    raw.append("/home/deck")
+    try:
+        raw.extend(glob.glob("/home/*"))
+    except OSError:
+        pass
+
+    homes: list[str] = []
+    for value in raw:
+        if not value:
+            continue
+        path = os.path.normpath(os.path.expanduser(str(value)))
+        if os.path.isabs(path) and path not in homes:
+            homes.append(path)
+    return homes
+
+
+def _steam_root_candidates(home: str) -> list[str]:
+    """返回某个家目录下可能存在的 Steam 根目录."""
+    paths: list[str] = []
+    steam_env = os.environ.get("STEAM_ROOT")
+    if steam_env:
+        paths.append(steam_env)
+    paths.extend(
+        [
+            os.path.join(home, ".steam", "root"),
+            os.path.join(home, ".steam", "steam"),
+            os.path.join(home, ".steam", "debian-installation"),
+            os.path.join(home, ".local", "share", "Steam"),
+            os.path.join(
+                home,
+                ".var",
+                "app",
+                "com.valvesoftware.Steam",
+                ".local",
+                "share",
+                "Steam",
+            ),
+            os.path.join(
+                home,
+                ".var",
+                "app",
+                "com.valvesoftware.Steam",
+                ".steam",
+                "steam",
+            ),
+        ]
+    )
+    roots: list[str] = []
+    for path in paths:
+        if not (os.path.isdir(path) or os.path.islink(path)):
+            continue
+        real = os.path.realpath(path)
+        if real not in roots:
+            roots.append(real)
+    return roots
+
+
+def _find_steam_root(trace: list[str] | None = None) -> str | None:
+    homes = _home_candidates()
+    checked: list[str] = []
+    for home in homes:
+        for candidate in _steam_root_candidates(home):
+            checked.append(candidate)
+            if os.path.isdir(os.path.join(candidate, "steamapps")):
+                if trace is not None:
+                    trace.append(f"Steam 根目录: {candidate}")
+                return candidate
+    if trace is not None:
+        trace.append(
+            "未找到 Steam 根目录（已检查: "
+            + (", ".join(checked[:6]) or "无")
+            + "）"
+        )
     return None
 
 
 def _parse_library_folders(steam_root: str) -> list[str]:
     libs = [steam_root]
-    vdf = os.path.join(steam_root, "steamapps", "libraryfolders.vdf")
-    if not os.path.exists(vdf):
-        return libs
-    try:
-        with open(vdf, "r", encoding="utf-8", errors="ignore") as f:
-            text = f.read()
-    except OSError:
-        return libs
-    # VDF 里的路径形如 "path" "C:\\...\\steam" 或 "path" "/run/media/..."
-    for m in re.finditer(r'"path"\s*"([^"]+)"', text):
-        p = m.group(1).replace("\\\\", "\\")
-        if p and p not in libs:
-            libs.append(p)
+    vdfs = [
+        os.path.join(steam_root, "steamapps", "libraryfolders.vdf"),
+        os.path.join(steam_root, "config", "libraryfolders.vdf"),
+    ]
+    for vdf in vdfs:
+        if not os.path.isfile(vdf):
+            continue
+        try:
+            with open(vdf, "r", encoding="utf-8", errors="ignore") as f:
+                text = f.read()
+        except OSError:
+            continue
+        # VDF 里的路径形如 "path" "C:\\...\\steam" 或 "path" "/run/media/..."
+        for m in re.finditer(r'"path"\s*"([^"]+)"', text, re.IGNORECASE):
+            p = m.group(1).replace("\\\\", "\\")
+            p = os.path.normpath(p)
+            if p and p not in libs:
+                libs.append(p)
+    return libs
+
+
+def _scan_extra_libraries(homes: list[str]) -> list[str]:
+    """扫描 SD 卡/外置盘上未写入 libraryfolders.vdf 的 Steam 库."""
+    patterns: list[str] = []
+    for base in ("/run/media", "/media", "/mnt"):
+        for depth in ("*", "*/*", "*/*/*"):
+            for layout in ("", "SteamLibrary", "Steam"):
+                patterns.append(
+                    os.path.join(base, depth, layout, "steamapps")
+                )
+    for home in homes:
+        patterns.extend(
+            [
+                os.path.join(home, "steamapps"),
+                os.path.join(home, "SteamLibrary", "steamapps"),
+                os.path.join(home, "Steam", "steamapps"),
+            ]
+        )
+
+    libs: list[str] = []
+    for pattern in patterns:
+        try:
+            matches = glob.glob(pattern)
+        except OSError:
+            continue
+        for steamapps in matches:
+            if not os.path.isdir(steamapps):
+                continue
+            lib = os.path.dirname(os.path.normpath(steamapps))
+            real = os.path.realpath(lib)
+            if real not in libs:
+                libs.append(real)
     return libs
 
 
@@ -365,56 +488,115 @@ def _parse_installdir(acf_path: str) -> str:
 
 
 def _is_limbus_dir(d: str) -> bool:
-    return os.path.isdir(os.path.join(d, DATA_DIR))
+    if not os.path.isdir(d):
+        return False
+    if os.path.isdir(os.path.join(d, DATA_DIR)):
+        return True
+    # 个别系统/解压方式会改变大小写, 做一次不区分大小写的兜底.
+    try:
+        for name in os.listdir(d):
+            if name.lower() == DATA_DIR.lower() and os.path.isdir(
+                os.path.join(d, name)
+            ):
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _find_limbus_in_library(lib: str, trace: list[str]) -> str | None:
+    steamapps = os.path.join(lib, "steamapps")
+    if not os.path.isdir(steamapps):
+        return None
+
+    # 1) 首选 AppID 精确匹配
+    acf = os.path.join(steamapps, f"appmanifest_{APP_ID}.acf")
+    d = _parse_installdir(acf)
+    if d:
+        full = os.path.join(steamapps, "common", d)
+        if _is_limbus_dir(full):
+            trace.append(f"通过 AppID 找到: {full}")
+            return full
+
+    # 2) 遍历 appmanifest 匹配 installdir 含 limbus
+    try:
+        names = sorted(os.listdir(steamapps))
+    except OSError:
+        names = []
+    for fname in names:
+        if not (
+            fname.startswith("appmanifest_") and fname.endswith(".acf")
+        ):
+            continue
+        d = _parse_installdir(os.path.join(steamapps, fname))
+        if d and "limbus" in d.lower():
+            full = os.path.join(steamapps, "common", d)
+            if _is_limbus_dir(full):
+                trace.append(f"通过 manifest 找到: {full}")
+                return full
+
+    # 3) manifest 缺失/损坏时, 扫描 common 下名字含 limbus 的目录
+    common = os.path.join(steamapps, "common")
+    try:
+        entries = sorted(os.listdir(common))
+    except OSError:
+        entries = []
+    for entry in entries:
+        if "limbus" in entry.lower():
+            full = os.path.join(common, entry)
+            if _is_limbus_dir(full):
+                trace.append(f"通过 common 目录找到: {full}")
+                return full
+
+    # 4) fallback 固定目录名
+    fallback = os.path.join(common, "Limbus Company")
+    if _is_limbus_dir(fallback):
+        trace.append(f"通过默认目录找到: {fallback}")
+        return fallback
+    return None
+
+
+def _locate_limbus(trace: list[str] | None = None) -> str | None:
+    """定位游戏目录并记录检测过程, 供 locate 返回诊断信息."""
+    if trace is None:
+        trace = []
+    homes = _home_candidates()
+    trace.append("用户目录: " + (", ".join(homes[:3]) or "未知"))
+    _find_steam_root(trace)
+
+    libs: list[str] = []
+
+    def _add_lib(lib: str) -> None:
+        if not lib or not os.path.isdir(lib):
+            return
+        real = os.path.realpath(lib)
+        if real not in libs:
+            libs.append(real)
+
+    for home in homes:
+        for root in _steam_root_candidates(home):
+            for lib in _parse_library_folders(root):
+                _add_lib(lib)
+    for lib in _scan_extra_libraries(homes):
+        _add_lib(lib)
+
+    if not libs:
+        trace.append("未发现任何 steamapps 库")
+    else:
+        trace.append(f"已检查 {len(libs)} 个 Steam 库")
+    for lib in libs:
+        found = _find_limbus_in_library(lib, trace)
+        if found:
+            _log(f"找到游戏目录: {found}")
+            return found
+
+    _log("未找到 Limbus Company: " + "；".join(trace[-4:]))
+    return None
 
 
 def find_limbus() -> str | None:
     """在 SteamOS 上定位 Limbus Company 安装目录."""
-    steam_root = _find_steam_root()
-    if not steam_root:
-        _log("未找到 Steam 根目录")
-        return None
-    _log(f"Steam 根目录: {steam_root}")
-
-    libs = _parse_library_folders(steam_root)
-    for lib in libs:
-        steamapps = os.path.join(lib, "steamapps")
-        if not os.path.isdir(steamapps):
-            continue
-
-        # 1) 首选 AppID 精确匹配
-        acf = os.path.join(steamapps, f"appmanifest_{APP_ID}.acf")
-        if os.path.exists(acf):
-            d = _parse_installdir(acf)
-            if d:
-                full = os.path.join(steamapps, "common", d)
-                if _is_limbus_dir(full):
-                    _log(f"通过 AppID 找到: {full}")
-                    return full
-
-        # 2) 遍历 appmanifest 匹配 installdir 含 limbus
-        try:
-            names = os.listdir(steamapps)
-        except OSError:
-            continue
-        for fname in names:
-            if not (fname.startswith("appmanifest_") and fname.endswith(".acf")):
-                continue
-            d = _parse_installdir(os.path.join(steamapps, fname))
-            if d and "limbus" in d.lower():
-                full = os.path.join(steamapps, "common", d)
-                if _is_limbus_dir(full):
-                    _log(f"通过 installdir 匹配找到: {full}")
-                    return full
-
-        # 3) fallback 固定目录名
-        fallback = os.path.join(steamapps, "common", "Limbus Company")
-        if _is_limbus_dir(fallback):
-            _log(f"通过 fallback 找到: {fallback}")
-            return fallback
-
-    _log("在所有 Steam 库中都未找到 Limbus Company")
-    return None
+    return _locate_limbus()
 
 
 # ---------------------------------------------------------------------------
@@ -1253,7 +1435,8 @@ class Plugin:
     # --- 供前端 callable 调用的方法 -------------------------------------
     async def get_status(self) -> dict:
         loop = asyncio.get_running_loop()
-        game_dir = await loop.run_in_executor(None, find_limbus)
+        trace: list[str] = []
+        game_dir = await loop.run_in_executor(None, _locate_limbus, trace)
 
         status = {
             "game_dir": game_dir or "",
@@ -1262,6 +1445,11 @@ class Plugin:
             "version": 0,
             "latest_version": "",
             "lang": "",
+            "detect_reason": (
+                "；".join(trace[-4:])
+                if game_dir is None
+                else (trace[-1] if trace else "")
+            ),
         }
         if game_dir:
             status["installed"] = _current_version(game_dir) > 0
@@ -1273,17 +1461,34 @@ class Plugin:
                         status["lang"] = json.load(f).get("lang", "")
                 except (OSError, json.JSONDecodeError):
                     pass
-        try:
-            info = await loop.run_in_executor(None, _get_latest_release, "auto")
-            status["latest_version"] = info.tag
-        except Exception as e:  # noqa: BLE001
-            _log(f"获取最新版本失败: {_short_err(e)}")
+        # 注意: 这里只做本地检测, 不访问网络. 最新版本由
+        # get_latest_version 异步获取, 避免网络卡顿拖住目录检测.
         return status
+
+    async def get_latest_version(self, source: str = "auto") -> dict:
+        """单独获取最新汉化版本, 与本地游戏目录检测解耦."""
+        mode = _normalize_source_mode(source)
+        loop = asyncio.get_running_loop()
+        try:
+            info = await loop.run_in_executor(None, _get_latest_release, mode)
+            return {"ok": True, "tag": info.tag}
+        except Exception as e:  # noqa: BLE001
+            msg = _short_err(e)
+            _log(f"获取最新版本失败: {msg}")
+            return {"ok": False, "tag": "", "error": msg}
 
     async def locate(self) -> dict:
         loop = asyncio.get_running_loop()
-        game_dir = await loop.run_in_executor(None, find_limbus)
-        return {"game_dir": game_dir or "", "found": game_dir is not None}
+        trace: list[str] = []
+        game_dir = await loop.run_in_executor(None, _locate_limbus, trace)
+        reason = trace[-1] if trace else ""
+        if not game_dir:
+            reason = "；".join(trace[-4:]) or "未找到 Steam 库"
+        return {
+            "game_dir": game_dir or "",
+            "found": game_dir is not None,
+            "reason": reason,
+        }
 
     async def install(self, force: bool = False, source: str = "auto") -> dict:
         """下载并安装汉化. source: auto / direct / mirror."""

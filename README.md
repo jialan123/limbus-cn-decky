@@ -118,7 +118,9 @@
 
 **提示“未找到 Limbus Company 安装目录”**
 
-确认游戏是通过 Steam 安装的，并且 `steamapps/appmanifest_1973530.acf` 存在。插件会读取 `steamapps/libraryfolders.vdf` 查找其他库和 SD 卡。装好游戏或挂载 SD 卡后，点「重新检测游戏」；必要时重启 Decky Loader。
+插件会同时检查 Decky 提供的用户目录（`DECKY_USER_HOME` / `DECKY_USER`）、`HOME`、`/home/deck` 以及其他 `/home/*` 用户目录，再读取各 Steam 根目录下的 `steamapps/libraryfolders.vdf`，并扫描 `/run/media`、`/media`、`/mnt` 下挂载的 SD 卡 / 外置盘 Steam 库。即使插件后端以 root 运行（`HOME=/root`）或游戏装在非 `deck` 用户下，也应该能识别。
+
+如果仍提示未找到，确认游戏确实是通过 Steam 安装的，并且游戏目录下存在 `LimbusCompany_Data`（以及 `steamapps/appmanifest_1973530.acf`）。装好游戏或挂载 SD 卡后，点「重新检测游戏」，提示里会显示检查过的用户目录、Steam 根目录和库数量；必要时重启 Decky Loader。目录检测只读本地磁盘，不依赖网络，所以断网时也能显示游戏目录。
 
 **提示 SHA-256 不匹配 / ZIP 文件损坏**
 
@@ -153,7 +155,7 @@ python3 build_zip.py    # 生成 limbus-cn-decky-<version>.zip
 python3 -m unittest discover -s tests -v
 ```
 
-测试覆盖：多源元数据选择与摘要合并、模式过滤、候选源排序、短块下载、HTML 错误页、206 部分响应、截断、SHA-256 不匹配、重试与换源、zip-slip、带顶层目录的包结构、成功安装、替换前失败、替换后失败回滚、回滚失败保留备份。
+测试覆盖：多源元数据选择与摘要合并、模式过滤、候选源排序、短块下载、HTML 错误页、206 部分响应、截断、SHA-256 不匹配、重试与换源、zip-slip、带顶层目录的包结构、成功安装、替换前失败、替换后失败回滚、回滚失败保留备份；以及目录检测（`DECKY_USER_HOME` 优先、非 deck 用户、`libraryfolders.vdf` 中的 SD 卡库、挂载盘额外库、断网时 `get_status` 仍能返回本地目录）。
 
 ## 项目结构
 
@@ -173,6 +175,13 @@ limbus-cn-decky/
 ```
 
 ## 版本说明
+
+### 0.3.1
+
+- 修复「检测不到游戏目录」：Steam 根目录改为遍历 Decky 用户目录、`HOME`、pwd 用户目录、`/home/deck` 和 `/home/*`，不再假设当前用户一定是 `deck`。
+- 同时读取 `steamapps/libraryfolders.vdf` 与 `config/libraryfolders.vdf`，并额外扫描 `/run/media`、`/media`、`/mnt` 下挂载的 SD 卡 / 外置盘 Steam 库。
+- 游戏目录识别支持 `LimbusCompany_Data` 大小写兜底、manifest 缺失时按 common 目录名查找。
+- 本地目录检测与最新版本查询解耦：断网或元数据源超时时，游戏目录仍会立即显示；检测失败时前端显示具体原因而不是一直停在「检测中」。
 
 ### 0.3.0
 

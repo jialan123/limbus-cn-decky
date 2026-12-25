@@ -102,6 +102,7 @@ const NEXT_MODE = {
 };
 // ---- 后端 callable 声明 (汉化) ----------------------------------------
 const getStatus = callable("get_status");
+const getLatest = callable("get_latest_version");
 const locate = callable("locate");
 const install = callable("install");
 const uninstall = callable("uninstall");
@@ -127,13 +128,42 @@ function ModeButton({ mode, setMode, busy }) {
 function HanhuaTab({ busy, setBusy, stage, setStage, refresh, mode }) {
     const [status, setStatus] = SP_REACT.useState(null);
     const load = async () => {
-        const s = await getStatus();
-        setStatus(s);
-        return s;
+        try {
+            const s = await getStatus();
+            setStatus(s);
+            return s;
+        }
+        catch (e) {
+            setStatus({
+                found: false,
+                installed: false,
+                version: 0,
+                latest_version: "",
+                game_dir: "",
+                error: e instanceof Error ? e.message : String(e),
+            });
+            return null;
+        }
     };
     SP_REACT.useEffect(() => {
         load();
     }, []);
+    // 最新版本单独查询，网络慢/失败都不影响游戏目录显示。
+    SP_REACT.useEffect(() => {
+        if (!status?.found || !status?.game_dir)
+            return;
+        let alive = true;
+        getLatest(mode)
+            .then((r) => {
+            if (alive && r.ok && r.tag) {
+                setStatus((prev) => prev ? { ...prev, latest_version: r.tag } : prev);
+            }
+        })
+            .catch(() => { });
+        return () => {
+            alive = false;
+        };
+    }, [mode, status?.found, status?.game_dir]);
     const onInstall = async (force) => {
         setBusy(true);
         setStage("准备中...");
@@ -167,12 +197,29 @@ function HanhuaTab({ busy, setBusy, stage, setStage, refresh, mode }) {
         !!status?.version &&
         !!status?.latest_version &&
         Number(status.latest_version) === status.version;
-    return (SP_JSX.jsxs("div", { children: [SP_JSX.jsxs(DFL.PanelSection, { title: "\u96F6\u534F\u4F1A\u6C49\u5316 (\u8FB9\u72F1\u516C\u53F8)", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "\u6E38\u620F\u76EE\u5F55", description: status?.game_dir || (status?.found === false ? "未找到" : "检测中...") }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "\u5B89\u88C5\u72B6\u6001", description: installed ? `已安装, 本地版本 ${status?.version}` : "未安装" }) }), installed && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "\u6700\u65B0\u7248\u672C", description: status?.latest_version || "未知" }) })), busy && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { style: { display: "flex", alignItems: "center", gap: "8px" }, children: [SP_JSX.jsx(DFL.Spinner, {}), SP_JSX.jsx("span", { children: stage })] }) })), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", disabled: busy || !status?.found, onClick: () => onInstall(false), children: installed ? (upToDate ? "已是最新版本" : "更新汉化") : "安装汉化" }) }), installed && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", disabled: busy, onClick: () => onInstall(true), children: "\u5F3A\u5236\u91CD\u88C5" }) })), installed && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", disabled: busy, onClick: onUninstall, children: "\u5378\u8F7D\u6C49\u5316" }) })), !status?.found && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", disabled: busy, onClick: async () => {
-                                const r = await locate();
-                                toaster.toast({
-                                    title: r.found ? "已找到游戏" : "仍未找到",
-                                    body: r.game_dir || "请确认已通过 Steam 安装 Limbus Company",
-                                });
+    return (SP_JSX.jsxs("div", { children: [SP_JSX.jsxs(DFL.PanelSection, { title: "\u96F6\u534F\u4F1A\u6C49\u5316 (\u8FB9\u72F1\u516C\u53F8)", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "\u6E38\u620F\u76EE\u5F55", description: status?.error
+                                ? `检测失败: ${status.error}`
+                                : status?.game_dir ||
+                                    (status?.found === false
+                                        ? status?.detect_reason
+                                            ? `未找到（${status.detect_reason}）`
+                                            : "未找到"
+                                        : "检测中...") }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "\u5B89\u88C5\u72B6\u6001", description: installed ? `已安装, 本地版本 ${status?.version}` : "未安装" }) }), installed && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "\u6700\u65B0\u7248\u672C", description: status?.latest_version || "未知" }) })), busy && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { style: { display: "flex", alignItems: "center", gap: "8px" }, children: [SP_JSX.jsx(DFL.Spinner, {}), SP_JSX.jsx("span", { children: stage })] }) })), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", disabled: busy || !status?.found, onClick: () => onInstall(false), children: installed ? (upToDate ? "已是最新版本" : "更新汉化") : "安装汉化" }) }), installed && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", disabled: busy, onClick: () => onInstall(true), children: "\u5F3A\u5236\u91CD\u88C5" }) })), installed && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", disabled: busy, onClick: onUninstall, children: "\u5378\u8F7D\u6C49\u5316" }) })), !status?.found && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", disabled: busy, onClick: async () => {
+                                try {
+                                    const r = await locate();
+                                    toaster.toast({
+                                        title: r.found ? "已找到游戏" : "仍未找到",
+                                        body: r.game_dir ||
+                                            r.reason ||
+                                            "请确认已通过 Steam 安装 Limbus Company",
+                                    });
+                                }
+                                catch (e) {
+                                    toaster.toast({
+                                        title: "检测异常",
+                                        body: e instanceof Error ? e.message : String(e),
+                                    });
+                                }
                                 await load();
                             }, children: "\u91CD\u65B0\u68C0\u6D4B\u6E38\u620F" }) }))] }), SP_JSX.jsxs(DFL.PanelSection, { title: "\u4F7F\u7528\u8BF4\u660E", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx("div", { className: DFL.staticClasses.PanelSectionTitle, children: "\u5B89\u88C5\u5B8C\u6210\u540E, \u8FDB\u5165\u6E38\u620F, \u5728\u767B\u5F55\u9875\u5DE6\u4E0B\u89D2\u70B9\u51FB\u8BED\u8A00\u6309\u94AE, \u9009\u62E9 LLC_zh-CN \u5373\u53EF\u542F\u7528\u6C49\u5316\u3002" }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx("div", { className: DFL.staticClasses.PanelSectionTitle, children: "\u6C49\u5316\u8D44\u6E90\u7531\u96F6\u534F\u4F1A (LocalizeLimbusCompany) \u63D0\u4F9B, \u672C\u63D2\u4EF6\u4EC5\u8D1F\u8D23\u4E0B\u8F7D\u4E0E\u5B89\u88C5\u3002" }) })] })] }));
 }

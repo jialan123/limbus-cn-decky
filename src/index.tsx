@@ -44,9 +44,16 @@ const getStatus = callable<[], {
   version: number;
   latest_version: string;
   lang: string;
+  detect_reason?: string;
 }>("get_status");
 
-const locate = callable<[], { game_dir: string; found: boolean }>("locate");
+const getLatest = callable<[source: DownloadMode], {
+  ok: boolean;
+  tag: string;
+  error?: string;
+}>("get_latest_version");
+
+const locate = callable<[], { game_dir: string; found: boolean; reason?: string }>("locate");
 
 const install = callable<[force: boolean, source: DownloadMode], {
   ok: boolean;
@@ -133,17 +140,49 @@ function HanhuaTab({ busy, setBusy, stage, setStage, refresh, mode }: {
     version: number;
     latest_version: string;
     game_dir: string;
+    detect_reason?: string;
+    error?: string;
   } | null>(null);
 
   const load = async () => {
-    const s = await getStatus();
-    setStatus(s);
-    return s;
+    try {
+      const s = await getStatus();
+      setStatus(s);
+      return s;
+    } catch (e) {
+      setStatus({
+        found: false,
+        installed: false,
+        version: 0,
+        latest_version: "",
+        game_dir: "",
+        error: e instanceof Error ? e.message : String(e),
+      });
+      return null;
+    }
   };
 
   useEffect(() => {
     load();
   }, []);
+
+  // 最新版本单独查询，网络慢/失败都不影响游戏目录显示。
+  useEffect(() => {
+    if (!status?.found || !status?.game_dir) return;
+    let alive = true;
+    getLatest(mode)
+      .then((r) => {
+        if (alive && r.ok && r.tag) {
+          setStatus((prev) =>
+            prev ? { ...prev, latest_version: r.tag } : prev
+          );
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [mode, status?.found, status?.game_dir]);
 
   const onInstall = async (force: boolean) => {
     setBusy(true);
@@ -186,7 +225,16 @@ function HanhuaTab({ busy, setBusy, stage, setStage, refresh, mode }: {
         <PanelSectionRow>
           <Field
             label="游戏目录"
-            description={status?.game_dir || (status?.found === false ? "未找到" : "检测中...")}
+            description={
+              status?.error
+                ? `检测失败: ${status.error}`
+                : status?.game_dir ||
+                  (status?.found === false
+                    ? status?.detect_reason
+                      ? `未找到（${status.detect_reason}）`
+                      : "未找到"
+                    : "检测中...")
+            }
           />
         </PanelSectionRow>
 
@@ -244,11 +292,21 @@ function HanhuaTab({ busy, setBusy, stage, setStage, refresh, mode }: {
               layout="below"
               disabled={busy}
               onClick={async () => {
-                const r = await locate();
-                toaster.toast({
-                  title: r.found ? "已找到游戏" : "仍未找到",
-                  body: r.game_dir || "请确认已通过 Steam 安装 Limbus Company",
-                });
+                try {
+                  const r = await locate();
+                  toaster.toast({
+                    title: r.found ? "已找到游戏" : "仍未找到",
+                    body:
+                      r.game_dir ||
+                      r.reason ||
+                      "请确认已通过 Steam 安装 Limbus Company",
+                  });
+                } catch (e) {
+                  toaster.toast({
+                    title: "检测异常",
+                    body: e instanceof Error ? e.message : String(e),
+                  });
+                }
                 await load();
               }}
             >

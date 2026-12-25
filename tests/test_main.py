@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
@@ -415,6 +416,121 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(main._current_version(self.game), 0)  # backup 还在 work_dir, 未误删
         self.assertTrue(os.path.isfile(os.path.join(backup, "StoryData", "old.txt")))
         self.assertRegex(msg, r"backup-LLC_zh-CN")
+
+
+class DetectionTests(unittest.TestCase):
+    """Steam 目录检测回归: 不依赖真实的 /home/deck 或网络."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = os.path.join(self.tmp.name, "home", "alice")
+        os.makedirs(self.home)
+        self.game_name = "Limbus Company"
+        self._saved_env = {
+            k: os.environ.get(k)
+            for k in ("DECKY_USER_HOME", "DECKY_USER", "STEAM_ROOT", "HOME")
+        }
+
+    def tearDown(self):
+        for k, v in self._saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _make_library(self, lib: str) -> str:
+        game = os.path.join(lib, "steamapps", "common", self.game_name)
+        os.makedirs(os.path.join(game, "LimbusCompany_Data", "Lang"), exist_ok=True)
+        return game
+
+    def _make_vdf(self, root: str, libraries: list[str]):
+        steamapps = os.path.join(root, "steamapps")
+        os.makedirs(steamapps, exist_ok=True)
+        lines = ['"libraryfolders"', "{"]
+        for i, lib in enumerate(libraries):
+            path = lib.replace("\\", "\\\\")
+            lines += [f'  "{i}"', "  {", f'    "path" "{path}"', "  }"]
+        lines += ["}"]
+        with open(os.path.join(steamapps, "libraryfolders.vdf"), "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+
+    def test_finds_game_in_library_vdf_on_sd_card(self):
+        root = os.path.join(self.home, ".steam", "steam")
+        sdlib = os.path.join(self.tmp.name, "run", "media", "deck", "SD", "SteamLibrary")
+        expected = self._make_library(sdlib)
+        self._make_vdf(root, [root, sdlib])
+        trace: list[str] = []
+        with mock.patch.object(main, "_home_candidates", return_value=[self.home]), mock.patch.object(
+            main, "_scan_extra_libraries", return_value=[]
+        ):
+            found = main._locate_limbus(trace)
+        self.assertEqual(os.path.normcase(found or ""), os.path.normcase(expected))
+        self.assertTrue(any("已检查 2 个 Steam 库" in t for t in trace), trace)
+
+    def test_finds_game_under_non_deck_user_local_steam(self):
+        root = os.path.join(self.home, ".local", "share", "Steam")
+        expected = self._make_library(root)
+        with mock.patch.object(main, "_home_candidates", return_value=[self.home]), mock.patch.object(
+            main, "_scan_extra_libraries", return_value=[]
+        ):
+            found = main._locate_limbus()
+        self.assertEqual(os.path.normcase(found or ""), os.path.normcase(expected))
+
+    def test_finds_game_in_mounted_extra_library(self):
+        extra = os.path.join(self.tmp.name, "mnt", "sdcard", "SteamLibrary")
+        expected = self._make_library(extra)
+        with mock.patch.object(main, "_home_candidates", return_value=[self.home]), mock.patch.object(
+            main, "_scan_extra_libraries", return_value=[extra]
+        ):
+            found = main._locate_limbus()
+        self.assertEqual(os.path.normcase(found or ""), os.path.normcase(expected))
+
+    def test_home_candidates_prioritize_decky_user_home(self):
+        other = os.path.join(self.tmp.name, "root")
+        os.makedirs(other)
+        os.environ["DECKY_USER_HOME"] = self.home
+        os.environ["HOME"] = other
+        os.environ.pop("DECKY_USER", None)
+        os.environ.pop("STEAM_ROOT", None)
+        homes = main._home_candidates()
+        self.assertEqual(homes[0], os.path.normpath(self.home))
+
+    def test_status_is_local_and_does_not_fetch_latest(self):
+        root = os.path.join(self.home, ".steam", "steam")
+        self._make_library(root)
+        plugin = main.Plugin()
+        with mock.patch.object(main, "_home_candidates", return_value=[self.home]), mock.patch.object(
+            main, "_scan_extra_libraries", return_value=[]
+        ), mock.patch.object(
+            main, "_get_latest_release", side_effect=AssertionError("network must not be touched")
+        ):
+            status = asyncio.run(plugin.get_status())
+        self.assertTrue(status["found"])
+        self.assertEqual(status["latest_version"], "")
+        self.assertEqual(
+            os.path.normcase(status["game_dir"]),
+            os.path.normcase(os.path.join(root, "steamapps", "common", self.game_name)),
+        )
+
+    def test_get_latest_version_failure_is_reported(self):
+        plugin = main.Plugin()
+        with mock.patch.object(
+            main, "_get_latest_release", side_effect=RuntimeError("all sources offline")
+        ):
+            result = asyncio.run(plugin.get_latest_version("auto"))
+        self.assertFalse(result["ok"])
+        self.assertIn("all sources offline", result["error"])
+
+    def test_locate_failure_returns_reason(self):
+        plugin = main.Plugin()
+        with mock.patch.object(main, "_home_candidates", return_value=[self.home]), mock.patch.object(
+            main, "_scan_extra_libraries", return_value=[]
+        ):
+            result = asyncio.run(plugin.locate())
+        self.assertFalse(result["found"])
+        self.assertEqual(result["game_dir"], "")
+        self.assertTrue(result["reason"])
 
 
 if __name__ == "__main__":
